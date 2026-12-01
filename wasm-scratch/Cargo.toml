@@ -1,0 +1,33 @@
+[package]
+name = "wasm-scratch"
+version = "0.0.0"
+edition = "2021"
+
+[workspace]
+
+[features]
+store = ["dep:sqlx", "dep:tokio"]
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+uuid = { version = "1.8", features = ["serde", "v4", "v5", "v7"] }
+chrono = { version = "0.4", features = ["serde"] }
+thiserror = "2.0"
+tracing = "0.1"
+json-patch = "1.2"
+sha2 = "0.10"
+tokio = { version = "1.45", features = ["rt", "time", "sync", "macros"], optional = true }
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite", "json", "uuid", "chrono", "migrate", "macros"], optional = true }
+
+[lib]
+crate-type = ["lib", "staticlib"]
+
+[profile.release]
+lto = true
+strip = true
+codegen-units = 1
+opt-level = "s"
+
+[patch.crates-io]
+sqlx-core = { path = "vendor/sqlx-core" }
