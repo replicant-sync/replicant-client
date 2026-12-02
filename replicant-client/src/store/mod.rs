@@ -4,8 +4,8 @@ use std::path::Path;
 use std::time::Duration;
 
 use serde_json::Value;
-use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
-use sqlx::{Row, Sqlite, SqliteConnection, SqlitePool, Transaction};
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqliteOwnedBuf, SqlitePoolOptions};
+use sqlx::{ConnectOptions, Connection, Row, Sqlite, SqliteConnection, SqlitePool, Transaction};
 use uuid::Uuid;
 
 use docs::{LogOrigin, Writer};
@@ -114,6 +114,9 @@ pub enum IdentityCheck {
 pub struct Store {
     pool: SqlitePool,
     options: SqliteConnectOptions,
+    /// An in-memory database lasts as long as a connection to it is open, and the pool may close
+    /// any of its own.
+    anchor: std::sync::Mutex<Option<SqliteConnection>>,
     instance_id: Uuid,
     /// How the per-document rules merge lists; the engine sets it from its config.
     pub(crate) list_merge: ListMergeConfig,
@@ -133,22 +136,68 @@ impl Store {
             .max_connections(POOL_SIZE)
             .connect_with(options.clone())
             .await?;
-        if let Err(error) = prepare(&pool, path).await {
+        let prepared = async {
+            v1_data::back_up_v1_database(&pool, path).await?;
+            prepare(&pool).await
+        };
+        if let Err(error) = prepared.await {
             pool.close().await;
             return Err(error);
         }
         Ok(Store {
             pool,
             options,
+            anchor: std::sync::Mutex::new(None),
             instance_id: Uuid::new_v4(),
             list_merge: ListMergeConfig::default(),
             title_pointer: None,
         })
     }
 
-    /// Awaits every pooled connection's shutdown.
+    /// A store with no files. `saved` is what `snapshot` returned, or `None` for a new store.
+    /// Every connection opened with its options shares the one database.
+    pub async fn open_in_memory(saved: Option<&[u8]>) -> StoreResult<Store> {
+        // memdb shares databases whose name starts with a slash.
+        let options = SqliteConnectOptions::new()
+            .filename(format!("/replicant-{}", Uuid::new_v4()))
+            .vfs("memdb")
+            .create_if_missing(true)
+            .journal_mode(SqliteJournalMode::Memory)
+            .busy_timeout(BUSY_TIMEOUT);
+        let mut anchor = options.connect().await?;
+        if let Some(saved) = saved {
+            restore(saved, &mut anchor).await?;
+        }
+        let pool = SqlitePoolOptions::new()
+            .max_connections(POOL_SIZE)
+            .connect_with(options.clone())
+            .await?;
+        if let Err(error) = prepare(&pool).await {
+            pool.close().await;
+            return Err(error);
+        }
+        Ok(Store {
+            pool,
+            options,
+            anchor: std::sync::Mutex::new(Some(anchor)),
+            instance_id: Uuid::new_v4(),
+            list_merge: ListMergeConfig::default(),
+            title_pointer: None,
+        })
+    }
+
+    /// The whole database as bytes, for `open_in_memory`.
+    pub async fn snapshot(&self) -> StoreResult<Vec<u8>> {
+        Ok(self.pool.acquire().await?.serialize(None).await?.to_vec())
+    }
+
+    /// Awaits every connection's shutdown.
     pub async fn close(&self) {
         self.pool.close().await;
+        let anchor = self.anchor.lock().ok().and_then(|mut anchor| anchor.take());
+        if let Some(anchor) = anchor {
+            let _ = anchor.close().await;
+        }
     }
 
     /// Identifies this engine's writes in the change log; new on every open.
@@ -294,8 +343,41 @@ impl Store {
     }
 }
 
-async fn prepare(pool: &SqlitePool, path: &Path) -> StoreResult<()> {
-    v1_data::back_up_v1_database(pool, path).await?;
+/// Copies a saved database into the shared one open on `to`. `sqlite3_deserialize` on `to` itself
+/// would detach it from the other connections.
+async fn restore(saved: &[u8], to: &mut SqliteConnection) -> StoreResult<()> {
+    let mut from = SqliteConnectOptions::new()
+        .filename(":memory:")
+        .connect()
+        .await?;
+    from.deserialize(None, SqliteOwnedBuf::try_from(saved)?, true)
+        .await?;
+    let result = unsafe {
+        use libsqlite3_sys::{
+            sqlite3_backup_finish, sqlite3_backup_init, sqlite3_backup_step, sqlite3_errcode,
+        };
+        let mut from = from.lock_handle().await?;
+        let mut to = to.lock_handle().await?;
+        let to = to.as_raw_handle().as_ptr();
+        let main = b"main\0".as_ptr().cast();
+        let backup = sqlite3_backup_init(to, main, from.as_raw_handle().as_ptr(), main);
+        if backup.is_null() {
+            sqlite3_errcode(to)
+        } else {
+            sqlite3_backup_step(backup, -1);
+            sqlite3_backup_finish(backup)
+        }
+    };
+    from.close().await?;
+    if result != libsqlite3_sys::SQLITE_OK {
+        return Err(StoreError::Corrupt(format!(
+            "saved store (SQLite error {result})"
+        )));
+    }
+    Ok(())
+}
+
+async fn prepare(pool: &SqlitePool) -> StoreResult<()> {
     sqlx::migrate!("./migrations").run(pool).await?;
     v1_data::migrate_v1_data(pool).await?;
     sqlx::query("INSERT OR IGNORE INTO subscriptions (scope) VALUES (?), (?)")
@@ -371,6 +453,83 @@ mod tests {
         );
         store.user_id().await.unwrap();
         store.close().await;
+    }
+
+    #[tokio::test]
+    async fn an_in_memory_store_is_shared_with_its_change_log_reader() {
+        let store = Store::open_in_memory(None).await.unwrap();
+        store.ensure_user_config("ws://one").await.unwrap();
+        let mut reader = change_log::ChangeLogReader::open(&store, now_unix())
+            .await
+            .unwrap();
+        let id = store
+            .create_document(None, serde_json::json!({"a": 1}))
+            .await
+            .unwrap();
+        let change_log::LogRead::Docs(changes) = reader.read(now_unix()).await.unwrap() else {
+            panic!("the log was not trimmed");
+        };
+        assert_eq!(
+            changes.iter().map(|c| c.doc_id).collect::<Vec<_>>(),
+            vec![id]
+        );
+        reader.close().await.unwrap();
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_snapshot_reopens_with_the_same_documents_and_user() {
+        let store = Store::open_in_memory(None).await.unwrap();
+        let client = store.ensure_user_config("ws://one").await.unwrap();
+        let user = store.user_id().await.unwrap();
+        let id = store
+            .create_document(None, serde_json::json!({"a": 1}))
+            .await
+            .unwrap();
+        let saved = store.snapshot().await.unwrap();
+        store.close().await;
+
+        let again = Store::open_in_memory(Some(&saved)).await.unwrap();
+        assert_eq!(again.user_id().await.unwrap(), user);
+        assert_eq!(
+            again.ensure_user_config("ws://one").await.unwrap(),
+            client,
+            "one client id per data dir"
+        );
+        let document = again.get_document(id).await.unwrap().unwrap();
+        assert_eq!(document.content, serde_json::json!({"a": 1}));
+        // The restored store is shared and writable like a new one.
+        again
+            .create_document(None, serde_json::json!({"a": 2}))
+            .await
+            .unwrap();
+        assert_eq!(again.count_documents().await.unwrap(), 2);
+        again.close().await;
+    }
+
+    #[tokio::test]
+    async fn in_memory_stores_are_separate() {
+        let one = Store::open_in_memory(None).await.unwrap();
+        let two = Store::open_in_memory(None).await.unwrap();
+        one.ensure_user_config("ws://one").await.unwrap();
+        one.create_document(None, serde_json::json!({}))
+            .await
+            .unwrap();
+        assert_eq!(two.count_documents().await.unwrap(), 0);
+        one.close().await;
+        two.close().await;
+    }
+
+    #[tokio::test]
+    async fn damaged_saved_bytes_are_refused() {
+        assert!(Store::open_in_memory(Some(b"not a database"))
+            .await
+            .is_err());
+        let store = Store::open_in_memory(None).await.unwrap();
+        let mut saved = store.snapshot().await.unwrap();
+        store.close().await;
+        saved[..16].fill(0);
+        assert!(Store::open_in_memory(Some(&saved)).await.is_err());
     }
 
     #[tokio::test]

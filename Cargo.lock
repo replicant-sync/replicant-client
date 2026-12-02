@@ -1554,6 +1554,7 @@ dependencies = [
  "hex",
  "hmac 0.12.1",
  "json-patch",
+ "libsqlite3-sys",
  "rand 0.8.8",
  "reqwest",
  "serde",

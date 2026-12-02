@@ -9,6 +9,8 @@ tokio = { workspace = true }
 tokio-tungstenite = { version = "0.24", features = ["native-tls"] }
 futures-util = { version = "0.3", features = ["sink"] }
 tokio-util = { version = "0.7", features = ["time"] }
+# The same SQLite sqlx links.
+libsqlite3-sys = "0.40"
 sqlx = { version = "0.9", features = ["runtime-tokio", "sqlite", "json", "uuid", "chrono", "tls-rustls"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
