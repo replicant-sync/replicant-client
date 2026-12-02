@@ -129,6 +129,8 @@ fn create_with_config(
         list_merge: 0,
         list_merge_rules_json: ptr::null(),
         title_pointer: strings[6].as_ptr(),
+        saved_store: ptr::null(),
+        saved_store_len: 0,
     };
     change(&mut config);
     let mut handle = ptr::null_mut();
@@ -928,6 +930,8 @@ fn a_failed_create_leaves_the_out_handle_null() {
             list_merge: 0,
             list_merge_rules_json: ptr::null(),
             title_pointer: ptr::null(),
+            saved_store: ptr::null(),
+            saved_store_len: 0,
         };
         change(&mut config);
         let mut handle = stale;
@@ -1256,15 +1260,108 @@ fn a_config_email_that_is_not_utf8_is_refused() {
 }
 
 #[test]
+fn a_library_with_files_refuses_saved_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let bytes = [0u8; 4];
+    let (result, handle) = create_with(dir.path(), |config| {
+        config.saved_store = bytes.as_ptr();
+        config.saved_store_len = bytes.len();
+    });
+    assert_eq!(result, SyncResult::ErrorInvalidInput);
+    assert!(handle.is_null());
+}
+
+#[test]
+fn a_snapshot_is_the_whole_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let (result, handle) = create_with(dir.path(), |_| {});
+    assert_eq!(result, SyncResult::Success);
+    let (mut bytes, mut len) = (ptr::null_mut(), 0);
+    unsafe {
+        assert_eq!(
+            replicant_store_snapshot(handle, &mut bytes, &mut len),
+            SyncResult::Success
+        );
+        assert!(std::slice::from_raw_parts(bytes, len).starts_with(b"SQLite format 3\0"));
+        replicant_bytes_free(bytes, len);
+        assert_eq!(
+            replicant_store_snapshot(handle, ptr::null_mut(), &mut len),
+            SyncResult::ErrorInvalidInput
+        );
+    }
+    close(handle);
+}
+
+#[test]
+fn set_credentials_refuses_what_no_server_issued() {
+    let dir = tempfile::tempdir().unwrap();
+    let data_dir = c(dir.path().to_str().unwrap());
+    let set = |email: &str, user: &str, key: &str, secret: &str| {
+        let (email, user, key, secret) = (c(email), c(user), c(key), c(secret));
+        unsafe {
+            replicant_set_credentials(
+                data_dir.as_ptr(),
+                email.as_ptr(),
+                user.as_ptr(),
+                key.as_ptr(),
+                secret.as_ptr(),
+            )
+        }
+    };
+    let user = "00000000-0000-0000-0000-000000000007";
+    let nil = "00000000-0000-0000-0000-000000000000";
+    assert_eq!(
+        set("", user, "rpa_k", "rps_s"),
+        SyncResult::ErrorInvalidInput
+    );
+    assert_eq!(
+        set("a@b.c", "me", "rpa_k", "rps_s"),
+        SyncResult::ErrorInvalidInput
+    );
+    assert_eq!(
+        set("a@b.c", nil, "rpa_k", "rps_s"),
+        SyncResult::ErrorInvalidInput
+    );
+    assert_eq!(
+        set("a@b.c", user, "k", "rps_s"),
+        SyncResult::ErrorInvalidInput
+    );
+    assert_eq!(
+        set("a@b.c", user, "rpa_k", "s"),
+        SyncResult::ErrorInvalidInput
+    );
+    assert!(replicant_client::secret_store::load(dir.path())
+        .unwrap()
+        .is_none());
+
+    assert_eq!(set("a@b.c", user, "rpa_k", "rps_s"), SyncResult::Success);
+    let stored = replicant_client::secret_store::load(dir.path())
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.api_key, "rpa_k");
+    assert_eq!(stored.email.as_deref(), Some("a@b.c"));
+}
+
+#[test]
 fn a_config_or_state_smaller_than_this_version_is_refused() {
     assert_eq!(
         replicant_abi_version(),
         (REPLICANT_ABI_VERSION_MAJOR << 16) | REPLICANT_ABI_VERSION_MINOR
     );
     let dir = tempfile::tempdir().unwrap();
-    let (result, handle) = create_with(dir.path(), |config| config.struct_size -= 4);
+    // ABI 1.0's struct ended before `saved_store`.
+    let abi_1_0 = std::mem::offset_of!(ReplicantConfig, saved_store) as u32;
+    let (result, handle) = create_with(dir.path(), |config| config.struct_size = abi_1_0 - 4);
     assert_eq!(result, SyncResult::ErrorInvalidInput);
     assert!(handle.is_null());
+    // Fields past the host's struct are not read.
+    let (result, handle) = create_with(dir.path(), |config| {
+        config.struct_size = abi_1_0;
+        config.saved_store = std::ptr::NonNull::dangling().as_ptr();
+        config.saved_store_len = 1;
+    });
+    assert_eq!(result, SyncResult::Success);
+    close(handle);
     let handle = open(dir.path());
     let mut state = ReplicantState {
         struct_size: 3,

@@ -36,6 +36,10 @@ exclude = [
     "MAX_DIVERGENT_REPLIES",
     "MAX_IN_FLIGHT",
     "PAGE_LIMIT",
+    # SQLite's hooks in a wasm build.
+    "sqlite3_os_init",
+    "sqlite3_os_end",
+    "sqlite3_load_extension",
 ]
 
 # Prefix types to avoid polluting global namespace in C++

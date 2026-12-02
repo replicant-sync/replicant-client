@@ -65,6 +65,8 @@ pub struct EngineConfig {
     pub list_merge: ListMergeConfig,
     /// JSON Pointer to each document's title in its content; `None`: documents have no title.
     pub title_pointer: Option<String>,
+    #[cfg(target_os = "wasi")]
+    pub saved_store: Option<Vec<u8>>,
 }
 
 /// Idempotent, so a full command queue loses nothing.
@@ -231,7 +233,13 @@ impl Owner {
                 )));
             }
         }
+        #[cfg(not(target_os = "wasi"))]
         let mut store = retry_open(|| Store::open(db_path)).await?;
+        #[cfg(target_os = "wasi")]
+        let mut store = {
+            let _ = db_path;
+            Store::open_in_memory(config.saved_store.as_deref()).await?
+        };
         store.list_merge = config.list_merge.clone();
         store.title_pointer = config.title_pointer.clone();
         let store = Arc::new(store);

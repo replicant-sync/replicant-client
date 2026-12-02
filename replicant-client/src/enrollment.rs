@@ -1,9 +1,6 @@
 //! HTTP client for the plugin-initiated enrollment flow.
-use crate::secret_store::Credentials;
+use crate::credentials::{self, Credentials};
 use std::time::Duration;
-
-/// Longest api key or secret, in bytes, accepted from the server.
-const MAX_CRED_LEN: usize = 128;
 
 #[derive(Debug, thiserror::Error)]
 pub enum EnrollError {
@@ -19,18 +16,6 @@ pub enum EnrollError {
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
-
-fn validate(creds: &Credentials) -> Result<(), EnrollError> {
-    if creds.user_id.is_nil()
-        || !creds.api_key.starts_with("rpa_")
-        || creds.api_key.len() > MAX_CRED_LEN
-        || !creds.secret.starts_with("rps_")
-        || creds.secret.len() > MAX_CRED_LEN
-    {
-        return Err(EnrollError::InvalidResponse);
-    }
-    Ok(())
-}
 
 /// Requires `https://`, except `http://localhost` / `http://127.0.0.1`
 /// (any port) for tests and local dev.
@@ -122,7 +107,9 @@ async fn claim_with_timeouts(
                 .json::<Credentials>()
                 .await
                 .map_err(|_| EnrollError::InvalidResponse)?;
-            validate(&creds)?;
+            if !credentials::is_valid(&creds) {
+                return Err(EnrollError::InvalidResponse);
+            }
             Ok(creds)
         }
         401 => Err(EnrollError::InvalidToken),

@@ -157,6 +157,8 @@ impl Store {
     /// A store with no files. `saved` is what `snapshot` returned, or `None` for a new store.
     /// Every connection opened with its options shares the one database.
     pub async fn open_in_memory(saved: Option<&[u8]>) -> StoreResult<Store> {
+        #[cfg(target_os = "wasi")]
+        crate::sqlite_web::install_mutexes();
         // memdb shares databases whose name starts with a slash.
         let options = SqliteConnectOptions::new()
             .filename(format!("/replicant-{}", Uuid::new_v4()))

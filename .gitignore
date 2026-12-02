@@ -55,3 +55,7 @@ test_*.sh
 
 # Claude local session/handoff files
 .claude/
+
+# Filled by scripts/build_web.py
+/web/vendor/
+/web/target/

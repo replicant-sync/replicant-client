@@ -1,0 +1,27 @@
+# The wasm32-wasip1-threads static library. Build with scripts/build_web.py, which also fills
+# vendor/ from the registry and web/patches. Its own workspace, so that the patches and the lock
+# file do not touch native builds.
+[package]
+name = "replicant-client-web"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+replicant-client = { path = "../replicant-client" }
+
+[profile.release]
+lto = true
+strip = true
+codegen-units = 1
+opt-level = "s"
+panic = "abort"
+
+[patch.crates-io]
+sqlx-core = { path = "vendor/sqlx-core" }
+parking_lot_core = { path = "vendor/parking_lot_core" }

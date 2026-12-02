@@ -1,0 +1,63 @@
+diff --git a/src/thread_parker/mod.rs b/src/thread_parker/mod.rs
+index 230986b..6edc414 100644
+--- a/src/thread_parker/mod.rs
++++ b/src/thread_parker/mod.rs
+@@ -73,6 +73,9 @@ cfg_if! {
+     ))] {
+         #[path = "wasm_atomic.rs"]
+         mod imp;
++    } else if #[cfg(all(target_family = "wasm", target_feature = "atomics"))] {
++        #[path = "wasm_std.rs"]
++        mod imp;
+     } else if #[cfg(target_family = "wasm")] {
+         #[path = "wasm.rs"]
+         mod imp;
+diff --git b/src/thread_parker/wasm_std.rs b/src/thread_parker/wasm_std.rs
+new file mode 100644
+index 0000000..417762b
+--- /dev/null
++++ b/src/thread_parker/wasm_std.rs
+@@ -0,0 +1,43 @@
++//! A parker built on std's mutex and condvar, which work with wasm atomics.
++use std::sync::{Condvar, Mutex, MutexGuard};
++use std::time::Instant;
++
++pub struct ThreadParker { parked: Mutex<bool>, changed: Condvar }
++
++impl super::ThreadParkerT for ThreadParker {
++    type UnparkHandle = UnparkHandle;
++    const IS_CHEAP_TO_CONSTRUCT: bool = true;
++    fn new() -> ThreadParker { ThreadParker { parked: Mutex::new(false), changed: Condvar::new() } }
++    unsafe fn prepare_park(&self) { *self.parked.lock().unwrap() = true; }
++    unsafe fn timed_out(&self) -> bool { *self.parked.lock().unwrap() }
++    unsafe fn park(&self) {
++        let mut parked = self.parked.lock().unwrap();
++        while *parked { parked = self.changed.wait(parked).unwrap(); }
++    }
++    unsafe fn park_until(&self, timeout: Instant) -> bool {
++        let mut parked = self.parked.lock().unwrap();
++        while *parked {
++            let now = Instant::now();
++            if timeout <= now { return false; }
++            parked = self.changed.wait_timeout(parked, timeout - now).unwrap().0;
++        }
++        true
++    }
++    unsafe fn unpark_lock(&self) -> UnparkHandle {
++        UnparkHandle {
++            parked: std::mem::transmute::<MutexGuard<'_, bool>, MutexGuard<'static, bool>>(self.parked.lock().unwrap()),
++            changed: &self.changed,
++        }
++    }
++}
++
++pub struct UnparkHandle { parked: MutexGuard<'static, bool>, changed: *const Condvar }
++
++impl super::UnparkHandleT for UnparkHandle {
++    unsafe fn unpark(mut self) {
++        *self.parked = false;
++        (*self.changed).notify_one();
++    }
++}
++
++pub fn thread_yield() { std::thread::yield_now(); }

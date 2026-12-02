@@ -48,7 +48,7 @@ const PUMP_DESTROY_REQUESTED: u8 = 2;
 /// unknown `ReplicantHaltReason` is `Other`, an unknown error code is 0 (`Unknown`).
 pub const REPLICANT_ABI_VERSION_MAJOR: u32 = 1;
 /// See `REPLICANT_ABI_VERSION_MAJOR`.
-pub const REPLICANT_ABI_VERSION_MINOR: u32 = 0;
+pub const REPLICANT_ABI_VERSION_MINOR: u32 = 1;
 
 /// The library's ABI version, packed: `(major << 16) | minor`.
 #[no_mangle]
@@ -153,6 +153,12 @@ pub struct ReplicantConfig {
     /// with one recomputes every title and the search index, and titles end up mixed while both
     /// run.
     pub title_pointer: *const c_char,
+    /// ABI 1.1. May be null. Bytes from `replicant_store_snapshot` to open, copied before
+    /// `replicant_create` returns. Only for a library built without file access (wasm), where
+    /// null opens an empty store; elsewhere the database is in `data_dir` and non-null is refused
+    /// (`ErrorInvalidInput`).
+    pub saved_store: *const u8,
+    pub saved_store_len: usize,
 }
 
 /// Merge policy for a list changed on both sides. `ReplicantListMerge_Full` is refused for now.
@@ -270,7 +276,6 @@ pub struct ReplicantState {
 }
 
 /// The ABI 1.0 struct sizes: later versions append fields and keep accepting these.
-// A field added after 1.0 is read through a raw pointer, and only when `struct_size` covers it.
 const CONFIG_SIZE_V1_0: usize =
     std::mem::offset_of!(ReplicantConfig, title_pointer) + std::mem::size_of::<*const c_char>();
 const STATE_SIZE_V1_0: usize =
@@ -335,6 +340,22 @@ unsafe fn nullable_str_arg<'a>(value: *const c_char) -> Result<Option<&'a str>, 
             .map(Some)
             .ok_or(SyncResult::ErrorInvalidInput)
     }
+}
+
+/// The fields this library knows, null or zero where the host's struct is older. `None`: smaller
+/// than ABI 1.0.
+unsafe fn config_arg(config: *const ReplicantConfig) -> Option<ReplicantConfig> {
+    let size = ptr::addr_of!((*config).struct_size).read() as usize;
+    if size < CONFIG_SIZE_V1_0 {
+        return None;
+    }
+    let mut known = std::mem::zeroed::<ReplicantConfig>();
+    ptr::copy_nonoverlapping(
+        config.cast::<u8>(),
+        ptr::addr_of_mut!(known).cast::<u8>(),
+        size.min(std::mem::size_of::<ReplicantConfig>()),
+    );
+    Some(known)
 }
 
 unsafe fn uuid_arg(value: *const c_char) -> Option<Uuid> {
@@ -426,10 +447,17 @@ pub unsafe extern "C" fn replicant_create(
         if config.is_null() || out_handle.is_null() {
             return SyncResult::ErrorInvalidInput;
         }
-        let config = &*config;
-        if (config.struct_size as usize) < CONFIG_SIZE_V1_0 {
+        let Some(config) = config_arg(config) else {
             return SyncResult::ErrorInvalidInput;
-        }
+        };
+        let config = &config;
+        let saved_store = match (config.saved_store.is_null(), cfg!(target_os = "wasi")) {
+            (true, _) => None,
+            (false, true) => Some(
+                std::slice::from_raw_parts(config.saved_store, config.saved_store_len).to_vec(),
+            ),
+            (false, false) => return SyncResult::ErrorInvalidInput,
+        };
         let (
             Some(data_dir),
             Some(database_file),
@@ -466,6 +494,7 @@ pub unsafe extern "C" fn replicant_create(
             title_pointer: title_pointer
                 .filter(|pointer| !pointer.is_empty())
                 .map(str::to_string),
+            saved_store,
         };
         match host::attach(host_config) {
             Ok(handle) => {
@@ -1361,6 +1390,48 @@ pub unsafe extern "C" fn replicant_process_events(
     result
 }
 
+/// The whole database as bytes, for a host that keeps it itself (`ReplicantConfig.saved_store`).
+/// Includes unsent changes and the identity, not the credentials. Free the bytes with
+/// `replicant_bytes_free`.
+///
+/// # Safety
+/// `handle` must be a live handle; the out pointers must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn replicant_store_snapshot(
+    handle: *mut Replicant,
+    out_bytes: *mut *mut u8,
+    out_len: *mut usize,
+) -> SyncResult {
+    guard(|| {
+        if handle.is_null() || out_bytes.is_null() || out_len.is_null() {
+            return SyncResult::ErrorInvalidInput;
+        }
+        let handle = &(*handle).handle;
+        let store = handle.store();
+        match handle.block_on(store.snapshot()) {
+            Ok(bytes) => {
+                let bytes = Box::leak(bytes.into_boxed_slice());
+                *out_len = bytes.len();
+                *out_bytes = bytes.as_mut_ptr();
+                SyncResult::Success
+            }
+            Err(error) => {
+                tracing::warn!(%error, "replicant_store_snapshot failed");
+                SyncResult::ErrorDatabase
+            }
+        }
+    })
+}
+
+/// # Safety
+/// `bytes` and `len` must come from one `replicant_store_snapshot` call and not be freed twice.
+#[no_mangle]
+pub unsafe extern "C" fn replicant_bytes_free(bytes: *mut u8, len: usize) {
+    if !bytes.is_null() {
+        drop(Box::from_raw(ptr::slice_from_raw_parts_mut(bytes, len)));
+    }
+}
+
 /// # Safety
 /// `s` must come from this library and not be freed twice.
 #[no_mangle]
@@ -1513,6 +1584,54 @@ pub unsafe extern "C" fn replicant_enroll_claim(
     })
 }
 
+/// Stores credentials the host got from the server itself, as `replicant_enroll_claim` does with
+/// its own. For a host that makes the enrollment requests (a wasm build, whose
+/// `replicant_enroll_*` calls always fail) or that keeps the credentials between runs.
+/// Returns `ErrorInvalidInput` for a missing or malformed argument and `ErrorDatabase` when
+/// `data_dir` cannot hold credentials.
+///
+/// # Safety
+/// All pointers must be valid C strings.
+#[no_mangle]
+pub unsafe extern "C" fn replicant_set_credentials(
+    data_dir: *const c_char,
+    email: *const c_char,
+    user_id: *const c_char,
+    api_key: *const c_char,
+    api_secret: *const c_char,
+) -> SyncResult {
+    guard(|| {
+        let (Some(data_dir), Some(email), Some(user_id), Some(api_key), Some(api_secret)) = (
+            str_arg(data_dir),
+            str_arg(email),
+            uuid_arg(user_id),
+            str_arg(api_key),
+            str_arg(api_secret),
+        ) else {
+            return SyncResult::ErrorInvalidInput;
+        };
+        let credentials = crate::credentials::Credentials {
+            api_key: api_key.to_string(),
+            secret: api_secret.to_string(),
+            user_id,
+            email: Some(email.to_string()),
+        };
+        if email.is_empty()
+            || email.len() > REPLICANT_EMAIL_MAX_LEN
+            || !crate::credentials::is_valid(&credentials)
+        {
+            return SyncResult::ErrorInvalidInput;
+        }
+        match crate::secret_store::store(Path::new(data_dir), &credentials) {
+            Ok(()) => {
+                host::credentials_changed(Path::new(data_dir));
+                SyncResult::Success
+            }
+            Err(_) => SyncResult::ErrorDatabase,
+        }
+    })
+}
+
 /// Removes the stored credentials (sign-out) and tells this process's engines on `data_dir`:
 /// they halt as not enrolled and never join with the removed credentials. An engine in another
 /// process ends its live connection within about a second and never joins with the removed
@@ -1614,11 +1733,18 @@ mod tests {
     }
 
     #[test]
-    fn this_version_s_structs_are_the_abi_1_0_sizes() {
-        assert_eq!(std::mem::size_of::<ReplicantConfig>(), CONFIG_SIZE_V1_0);
+    fn this_version_s_structs_are_the_abi_1_1_sizes() {
+        assert!(std::mem::size_of::<ReplicantConfig>() > CONFIG_SIZE_V1_0);
         assert_eq!(std::mem::size_of::<ReplicantState>(), STATE_SIZE_V1_0);
         #[cfg(target_pointer_width = "64")]
-        assert_eq!((CONFIG_SIZE_V1_0, STATE_SIZE_V1_0), (80, 16));
+        assert_eq!(
+            (
+                CONFIG_SIZE_V1_0,
+                std::mem::size_of::<ReplicantConfig>(),
+                STATE_SIZE_V1_0
+            ),
+            (80, 96, 16)
+        );
     }
 
     #[test]
@@ -1642,8 +1768,9 @@ mod tests {
 
     #[test]
     fn a_restored_document_is_uploaded_without_another_write() {
+        use crate::credentials::Credentials;
         use crate::driver::test_server::ScriptedServer;
-        use crate::secret_store::{self, Credentials};
+        use crate::secret_store;
         use crate::store::test_support::{exec, ME};
 
         let server_runtime = Runtime::new().unwrap();
@@ -1679,6 +1806,8 @@ mod tests {
             list_merge: 0,
             list_merge_rules_json: ptr::null(),
             title_pointer: ptr::null(),
+            saved_store: ptr::null(),
+            saved_store_len: 0,
         };
         let mut handle = ptr::null_mut();
         assert_eq!(
