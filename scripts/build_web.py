@@ -42,6 +42,8 @@ def main():
         CC_wasm32_wasip1_threads=str(llvm / "bin" / f"clang{suffix}"),
         AR_wasm32_wasip1_threads=str(llvm / "bin" / f"llvm-ar{suffix}"),
         CFLAGS_wasm32_wasip1_threads=f"--target={TARGET} --sysroot={sysroot} -pthread -matomics -mbulk-memory {SQLITE_FLAGS}",
+        # libsqlite3-sys builds SQLite single-threaded for WASI; these flags come after its own.
+        LIBSQLITE3_FLAGS="-USQLITE_THREADSAFE -DSQLITE_THREADSAFE=1",
     )
     subprocess.run(["cargo", "build", "--release", "--locked", "--target", TARGET], cwd=WEB, env=environment, check=True)
     print(WEB / "target" / TARGET / "release" / "libreplicant_client_web.a")

@@ -186,7 +186,7 @@ jobs:
     - uses: actions/checkout@v4
 
     # Pinned: scripts/build_web.py passes the atomics cfg that stable rustc hides on this target.
-    - uses: dtolnay/rust-toolchain@1.91.0
+    - uses: dtolnay/rust-toolchain@1.100.1
       with:
         targets: wasm32-wasip1-threads
 

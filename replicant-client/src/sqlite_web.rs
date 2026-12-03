@@ -90,17 +90,6 @@ pub extern "C" fn sqlite3_os_end() -> c_int {
     SQLITE_OK
 }
 
-// SQLite omits load_extension on WASI but sqlx-sqlite references it unconditionally.
-#[no_mangle]
-pub extern "C" fn sqlite3_load_extension(
-    _: *mut c_void,
-    _: *const c_char,
-    _: *const c_char,
-    _: *mut *mut c_char,
-) -> c_int {
-    1
-}
-
 struct SqliteMutex {
     state: Mutex<(Option<ThreadId>, u32)>,
     free: Condvar,

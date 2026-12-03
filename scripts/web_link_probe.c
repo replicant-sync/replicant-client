@@ -1,7 +1,9 @@
-/* Links libreplicant_client_web.a into a Wasm module, as a browser host does. CI then checks the
-   module imports no file system calls. */
+/* Links libreplicant_client_web.a into a Wasm module, as a browser host does. CI checks the module
+   imports no file system calls, then runs it to check SQLite was built for threads. */
 #include <stdio.h>
 #include "replicant.h"
+
+int sqlite3_threadsafe(void);
 
 int main(int argc, char** argv) {
     (void)argv;
@@ -20,6 +22,6 @@ int main(int argc, char** argv) {
         }
         replicant_set_credentials("/", "", "", "", "");
     }
-    printf("abi %u\n", (unsigned)replicant_abi_version());
+    printf("abi %u threadsafe %d\n", (unsigned)replicant_abi_version(), sqlite3_threadsafe());
     return 0;
 }
