@@ -53,7 +53,7 @@ pub(crate) async fn seed_user(store: &Store, user_id: Uuid, adopted: bool) {
 }
 
 pub(crate) async fn count(store: &Store, sql: &str) -> i64 {
-    sqlx::query_scalar(sql)
+    sqlx::query_scalar(sqlx::AssertSqlSafe(sql.to_owned()))
         .fetch_one(&store.pool)
         .await
         .unwrap()
@@ -169,7 +169,10 @@ pub(crate) fn upsert_change(scope: &str, doc: DocEnvelope) -> Change {
 }
 
 pub(crate) async fn exec(store: &Store, sql: &str) {
-    sqlx::query(sql).execute(&store.pool).await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(sql.to_owned()))
+        .execute(&store.pool)
+        .await
+        .unwrap();
 }
 
 pub(crate) fn delete_change(scope: &str, doc_id: Uuid, seq: Seq) -> Change {

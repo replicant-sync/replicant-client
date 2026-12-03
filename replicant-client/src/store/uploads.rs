@@ -18,10 +18,11 @@ impl Store {
     /// `Effect::LoadPending`: documents with outbox rows and none parked (or an unparked delete
     /// as the last row), oldest row first.
     pub async fn load_pending(&self) -> StoreResult<Vec<Uuid>> {
-        let ids: Vec<String> =
-            sqlx::query_scalar(&format!("{PENDING_DOC_IDS} ORDER BY MIN(mutation_id)"))
-                .fetch_all(&self.pool)
-                .await?;
+        let ids: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "{PENDING_DOC_IDS} ORDER BY MIN(mutation_id)"
+        )))
+        .fetch_all(&self.pool)
+        .await?;
         ids.iter()
             .map(|id| Uuid::parse_str(id).map_err(StoreError::from))
             .collect()

@@ -420,9 +420,11 @@ pub(crate) async fn back_up_v1_database(pool: &SqlitePool, db_path: &Path) -> St
     }
     // Marks the file as backed up. The mark is written after the copy, so a backup restored
     // over the file is unmarked.
-    let marked = match sqlx::query(&format!("PRAGMA user_version = {V1_BACKED_UP}"))
-        .execute(&mut *lock)
-        .await
+    let marked = match sqlx::query(sqlx::AssertSqlSafe(format!(
+        "PRAGMA user_version = {V1_BACKED_UP}"
+    )))
+    .execute(&mut *lock)
+    .await
     {
         Ok(_) => lock.commit().await,
         Err(error) => Err(error),
