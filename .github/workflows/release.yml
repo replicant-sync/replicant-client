@@ -176,9 +176,50 @@ jobs:
           replicant-sdk-${{ env.SDK_VERSION }}-windows-x64-dynamic-crt.zip
         retention-days: 7
 
+  build-web:
+    name: Build SDK (web)
+    runs-on: ubuntu-latest
+    env:
+      SQLX_OFFLINE: true
+
+    steps:
+    - uses: actions/checkout@v4
+
+    # Pinned: scripts/build_web.py passes the atomics cfg that stable rustc hides on this target.
+    - uses: dtolnay/rust-toolchain@1.91.0
+      with:
+        targets: wasm32-wasip1-threads
+
+    # The WASI SDK the Reflex web build uses.
+    - name: Install WASI SDK 34
+      run: |
+        curl --fail --location --retry 3 --output wasi-sdk.tar.gz \
+          https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-34/wasi-sdk-34.0-x86_64-linux.tar.gz
+        echo "b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4  wasi-sdk.tar.gz" | sha256sum --check
+        tar -xzf wasi-sdk.tar.gz -C "$RUNNER_TEMP"
+        sdk="$RUNNER_TEMP/wasi-sdk-34.0-x86_64-linux"
+        printf 'LLVM_ROOT=%s\nWASI_SYSROOT=%s\n' "$sdk" "$sdk/share/wasi-sysroot" >> "$GITHUB_ENV"
+
+    - run: python3 scripts/build_web.py
+
+    # The host page loads replicant-ws.js as the "replicant_ws" import module.
+    - name: Create archive
+      run: |
+        mkdir -p web-dist/include web-dist/lib web-dist/js
+        cp replicant-client/include/replicant.h replicant-client/include/replicant.hpp web-dist/include/
+        cp web/target/wasm32-wasip1-threads/release/libreplicant_client_web.a web-dist/lib/
+        cp web/replicant-ws.js web-dist/js/
+        tar -czvf replicant-sdk-${{ env.SDK_VERSION }}-web-wasm32.tar.gz -C web-dist .
+
+    - uses: actions/upload-artifact@v4
+      with:
+        name: replicant-sdk-web
+        path: replicant-sdk-${{ env.SDK_VERSION }}-web-wasm32.tar.gz
+        retention-days: 7
+
   create-release:
     name: Create GitHub Release
-    needs: [build-dist]
+    needs: [build-dist, build-web]
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
     permissions:
@@ -201,6 +242,7 @@ jobs:
           artifacts/replicant-sdk-linux-arm64/*
           artifacts/replicant-sdk-macos/*
           artifacts/replicant-sdk-windows/*
+          artifacts/replicant-sdk-web/*
         generate_release_notes: true
       env:
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
