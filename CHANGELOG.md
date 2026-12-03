@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.8.0 - 2026-12-03
 
 - The bundled SQLite is now 3.54.1 (was 3.46.0), via sqlx 0.9 and `libsqlite3-sys` 0.40. This fixes
   CVE-2026-119375. Building from source needs Rust 1.94 or later.
