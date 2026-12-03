@@ -4,7 +4,7 @@
 use serde::Serialize;
 use serde_json::Value;
 use sqlx::sqlite::SqliteRow;
-use sqlx::Row;
+use sqlx::{AssertSqlSafe, Row};
 use uuid::Uuid;
 
 use super::uploads::PENDING_DOC_IDS;
@@ -48,13 +48,13 @@ pub struct ParkedDocument {
 }
 
 /// Visible documents (no pending delete), after `join`, narrowed by `filter` (`AND …`, may be empty).
-fn select_documents(join: &str, filter: &str) -> String {
-    format!(
+fn select_documents(join: &'static str, filter: &'static str) -> AssertSqlSafe<String> {
+    AssertSqlSafe(format!(
         "SELECT d.id, d.user_id, d.author_id, d.title, d.content, d.read_only, d.source_doc_id, \
          d.derived_from, d.created_at, d.updated_at, (d.read_only = 1 OR EXISTS (SELECT 1 FROM \
          doc_scopes s WHERE s.doc_id = d.id AND s.scope = '{SCOPE_CURATED}' AND s.member = 1)) \
          AS public FROM documents d {join} WHERE d.deleted_at IS NULL {filter}"
-    )
+    ))
 }
 
 fn parse_document(row: &SqliteRow) -> StoreResult<StoredDocument> {
@@ -85,7 +85,7 @@ fn parse_document(row: &SqliteRow) -> StoreResult<StoredDocument> {
 
 impl Store {
     pub async fn get_document(&self, doc_id: Uuid) -> StoreResult<Option<StoredDocument>> {
-        let row = sqlx::query(&select_documents("", "AND d.id = ?"))
+        let row = sqlx::query(select_documents("", "AND d.id = ?"))
             .bind(doc_id.to_string())
             .fetch_optional(&self.pool)
             .await?;
@@ -93,7 +93,7 @@ impl Store {
     }
 
     pub async fn list_documents(&self) -> StoreResult<Vec<StoredDocument>> {
-        let rows = sqlx::query(&select_documents("", "ORDER BY d.id"))
+        let rows = sqlx::query(select_documents("", "ORDER BY d.id"))
             .fetch_all(&self.pool)
             .await?;
         rows.iter().map(parse_document).collect()
@@ -121,21 +121,23 @@ impl Store {
     /// Documents the uploader will send. A parked document waits for the user's next edit
     /// (`list_parked`).
     pub async fn count_pending_sync(&self) -> StoreResult<u64> {
-        let count: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM ({PENDING_DOC_IDS})"))
-            .fetch_one(&self.pool)
-            .await?;
+        let count: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT COUNT(*) FROM ({PENDING_DOC_IDS})"
+        )))
+        .fetch_one(&self.pool)
+        .await?;
         Ok(count as u64)
     }
 
     /// Documents that stopped uploading until their next local edit, with the code of their
     /// newest parked row (`validation`, `forbidden`, `too_large`, `diverged`).
     pub async fn list_parked(&self) -> StoreResult<Vec<ParkedDocument>> {
-        let rows: Vec<(String, String)> = sqlx::query_as(&format!(
+        let rows: Vec<(String, String)> = sqlx::query_as(AssertSqlSafe(format!(
             "SELECT p.doc_id, (SELECT n.parked_error FROM outbox n WHERE n.doc_id = p.doc_id \
                  AND n.parked_error IS NOT NULL ORDER BY n.mutation_id DESC LIMIT 1) \
              FROM (SELECT DISTINCT doc_id FROM outbox WHERE parked_error IS NOT NULL) p \
              WHERE p.doc_id NOT IN ({PENDING_DOC_IDS}) ORDER BY p.doc_id"
-        ))
+        )))
         .fetch_all(&self.pool)
         .await?;
         rows.into_iter()
@@ -185,7 +187,7 @@ impl Store {
         query: &str,
         limit: u32,
     ) -> StoreResult<Vec<StoredDocument>> {
-        let rows = sqlx::query(&select_documents(
+        let rows = sqlx::query(select_documents(
             "JOIN documents_fts f ON f.document_id = d.id",
             "AND f.documents_fts MATCH ? ORDER BY f.rank LIMIT ?",
         ))

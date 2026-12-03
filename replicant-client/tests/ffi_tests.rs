@@ -207,7 +207,10 @@ fn sql(dir: &Path, statement: &str) {
             SqlitePool::connect_with(SqliteConnectOptions::new().filename(dir.join(DB_FILE)))
                 .await
                 .unwrap();
-        sqlx::query(statement).execute(&pool).await.unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(statement.to_owned()))
+            .execute(&pool)
+            .await
+            .unwrap();
         pool.close().await;
     });
 }

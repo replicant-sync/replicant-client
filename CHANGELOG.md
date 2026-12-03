@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- The bundled SQLite is now 3.54.1 (was 3.46.0), via sqlx 0.9 and `libsqlite3-sys` 0.40. This fixes
+  CVE-2026-119375. Building from source needs Rust 1.94 or later.
+- Dependencies updated to clear the security audit (openssl, rustls, quinn and others).
+  `serde_json` is pinned to 1.0.146 because later versions format floats differently, which would
+  change the content hashes shared with the server.
+
 ## 0.7.2 - 2026-10-19
 
 - Windows: opening a 0.6 data dir no longer fails with `ErrorMigrationFailed`. The
