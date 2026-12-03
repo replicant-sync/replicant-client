@@ -176,3 +176,54 @@ jobs:
         .\probe.exe; if ($LASTEXITCODE -ne 0) { exit 1 }
         python scripts\check_replicant_versions.py probe.exe
         if ($LASTEXITCODE -ne 0) { exit 1 }
+
+  web:
+    name: Web build (wasm32-wasip1-threads)
+    runs-on: ubuntu-latest
+    env:
+      SQLX_OFFLINE: true
+
+    steps:
+    - uses: actions/checkout@v4
+
+    # Pinned: scripts/build_web.py passes the atomics cfg that stable rustc hides on this target.
+    - uses: dtolnay/rust-toolchain@master
+      with:
+        toolchain: 1.100.1
+        targets: wasm32-wasip1-threads
+
+    # The WASI SDK the Reflex web build uses.
+    - name: Install WASI SDK 34
+      run: |
+        curl --fail --location --retry 3 --output wasi-sdk.tar.gz \
+          https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-34/wasi-sdk-34.0-x86_64-linux.tar.gz
+        echo "b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4  wasi-sdk.tar.gz" | sha256sum --check
+        tar -xzf wasi-sdk.tar.gz -C "$RUNNER_TEMP"
+        sdk="$RUNNER_TEMP/wasi-sdk-34.0-x86_64-linux"
+        printf 'LLVM_ROOT=%s\nWASI_SYSROOT=%s\n' "$sdk" "$sdk/share/wasi-sysroot" >> "$GITHUB_ENV"
+
+    - run: python3 scripts/build_web.py
+
+    # A browser has no file system, so the linked module must import no WASI file calls. Running it
+    # checks that SQLite was built for threads.
+    - name: Link, check imports and run
+      run: |
+        "$LLVM_ROOT/bin/clang" --target=wasm32-wasip1-threads --sysroot="$WASI_SYSROOT" -pthread -O2 \
+          -Ireplicant-client/include scripts/web_link_probe.c \
+          web/target/wasm32-wasip1-threads/release/libreplicant_client_web.a \
+          -Wl,--import-memory,--export-memory,--shared-memory,--initial-memory=33554432,--max-memory=1073741824,--gc-sections \
+          -o probe.wasm
+        node -e '
+          const { WASI } = require("node:wasi");
+          const probe = new WebAssembly.Module(require("fs").readFileSync("probe.wasm"));
+          const imports = WebAssembly.Module.imports(probe);
+          console.log(imports.map(i => `${i.module}.${i.name}`).join("\n"));
+          const files = imports.filter(i => /^(path_|fd_prestat_|fd_(sync|datasync|pread|pwrite|filestat|readdir|renumber|tell|allocate|advise))/.test(i.name));
+          if (files.length) { console.error("file system imports:", files.map(i => i.name).join(" ")); process.exit(1); }
+          const wasi = new WASI({ version: "preview1", args: ["probe"] });
+          const memory = new WebAssembly.Memory({ initial: 512, maximum: 16384, shared: true });
+          wasi.start(new WebAssembly.Instance(probe, {
+            env: { memory }, wasi: { "thread-spawn": () => -1 }, wasi_snapshot_preview1: wasi.wasiImport,
+            replicant_ws: { open: () => -1, send: () => -1, receive: () => -1, close: () => {} },
+          }));' | tee probe.txt
+        grep -q "threadsafe 1" probe.txt

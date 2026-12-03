@@ -55,6 +55,8 @@ pub struct HostConfig {
     pub list_merge: ListMergeConfig,
     /// JSON Pointer to each document's title; `None`: no titles. One per engine.
     pub title_pointer: Option<String>,
+    /// What an in-memory store opens with; only builds without file access use it.
+    pub saved_store: Option<Vec<u8>>,
 }
 
 impl HostConfig {
@@ -103,11 +105,15 @@ impl Shared {
         data_dir: PathBuf,
         config: HostConfig,
     ) -> Result<(Shared, Arc<EventQueue>), OpenError> {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
+        let mut runtime = tokio::runtime::Builder::new_multi_thread();
+        runtime
             .worker_threads(WORKER_THREADS)
-            .thread_name("replicant-engine")
-            .enable_all()
-            .build()?;
+            .thread_name("replicant-engine");
+        #[cfg(not(target_os = "wasi"))]
+        runtime.enable_all();
+        #[cfg(target_os = "wasi")]
+        runtime.enable_time();
+        let runtime = runtime.build()?;
         let (events_tx, events_rx) = mpsc::unbounded_channel();
         let engine_config = EngineConfig {
             server_url: config.server_url.clone(),
@@ -117,6 +123,8 @@ impl Shared {
             jitter_seed: rand::random(),
             list_merge: config.list_merge.clone(),
             title_pointer: config.title_pointer.clone(),
+            #[cfg(target_os = "wasi")]
+            saved_store: config.saved_store.clone(),
         };
         let engine = runtime
             .block_on(Engine::start(&key, engine_config, events_tx))
@@ -182,8 +190,9 @@ pub fn attach(config: HostConfig) -> Result<Handle, OpenError> {
             config.database_file
         )));
     }
+    #[cfg(not(target_os = "wasi"))]
     std::fs::create_dir_all(&config.data_dir)?;
-    let data_dir = std::fs::canonicalize(&config.data_dir)?;
+    let data_dir = resolve(&config.data_dir)?;
     let key = data_dir.join(&config.database_file);
     let slot = lock(&REGISTRY).entry(key.clone()).or_default().clone();
     let mut current = lock(&slot.0);
@@ -210,11 +219,20 @@ pub fn attach(config: HostConfig) -> Result<Handle, OpenError> {
     })
 }
 
+/// One name per data dir. Without files the host's own name is the only one.
+fn resolve(data_dir: &Path) -> std::io::Result<PathBuf> {
+    if cfg!(target_os = "wasi") {
+        Ok(data_dir.to_path_buf())
+    } else {
+        std::fs::canonicalize(data_dir)
+    }
+}
+
 /// Tells every engine in this process on `data_dir` that its stored credentials changed.
 /// Returns how many were told. Waits for an engine of that data dir that is starting, never for
 /// one on another data dir.
 pub fn credentials_changed(data_dir: &Path) -> usize {
-    let Ok(data_dir) = std::fs::canonicalize(data_dir) else {
+    let Ok(data_dir) = resolve(data_dir) else {
         return 0;
     };
     let slots: Vec<Arc<Slot>> = lock(&REGISTRY)

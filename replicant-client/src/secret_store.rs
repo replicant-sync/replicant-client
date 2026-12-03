@@ -8,18 +8,10 @@ use rand::RngCore;
 use std::io::{self, Error, ErrorKind};
 use std::path::{Path, PathBuf};
 
+pub use crate::credentials::Credentials;
+
 const KEY_FILE: &str = "key.bin";
 const CRED_FILE: &str = "credentials.enc";
-
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-pub struct Credentials {
-    pub api_key: String,
-    pub secret: String,
-    pub user_id: uuid::Uuid,
-    /// Signs the join. Credentials stored by 0.6 have none; the engine's configured email is used.
-    #[serde(default)]
-    pub email: Option<String>,
-}
 
 /// Reads the at-rest key if present. Never creates one — callers that must
 /// mint a key when absent use [`load_or_create_key`].

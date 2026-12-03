@@ -65,6 +65,8 @@ pub struct EngineConfig {
     pub list_merge: ListMergeConfig,
     /// JSON Pointer to each document's title in its content; `None`: documents have no title.
     pub title_pointer: Option<String>,
+    #[cfg(target_os = "wasi")]
+    pub saved_store: Option<Vec<u8>>,
 }
 
 /// Idempotent, so a full command queue loses nothing.
@@ -231,7 +233,13 @@ impl Owner {
                 )));
             }
         }
+        #[cfg(not(target_os = "wasi"))]
         let mut store = retry_open(|| Store::open(db_path)).await?;
+        #[cfg(target_os = "wasi")]
+        let mut store = {
+            let _ = db_path;
+            Store::open_in_memory(config.saved_store.as_deref()).await?
+        };
         store.list_merge = config.list_merge.clone();
         store.title_pointer = config.title_pointer.clone();
         let store = Arc::new(store);
@@ -802,8 +810,10 @@ where
     }
 }
 
+#[cfg(not(target_os = "wasi"))]
 const OPEN_ATTEMPTS: u64 = 4;
 
+#[cfg(not(target_os = "wasi"))]
 /// Two processes opening a pre-v2 data dir at once race the migrations (sqlx's SQLite migrator
 /// takes no lock) and the connect; the loser retries until the winner has finished.
 async fn retry_open<T, Fut>(mut open: impl FnMut() -> Fut) -> StoreResult<T>
@@ -823,6 +833,7 @@ where
     }
 }
 
+#[cfg(not(target_os = "wasi"))]
 fn lost_an_open_race(error: &StoreError) -> bool {
     match error {
         StoreError::Migrate(_) => !error.is_newer_schema(),

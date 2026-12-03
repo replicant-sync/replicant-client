@@ -82,6 +82,8 @@ public:
         ReplicantListMerge list_merge = ReplicantListMerge_Append; ///< When no rule matches.
         std::string list_merge_rules_json; ///< e.g. [{"path":"/pitches","policy":"append"}]; may be empty.
         std::string title_pointer; ///< JSON Pointer to each document's title, e.g. "/title"; empty: no titles.
+        std::string saved_store;   ///< From store_snapshot(), for a library built without file access (wasm);
+                                   ///< empty: a new store. Elsewhere it must be empty (ErrorInvalidInput).
     };
 
     /** Opens the data dir (migrating it after an upgrade). Throws SyncException; its result()
@@ -107,6 +109,8 @@ public:
         c_config.list_merge = static_cast<int32_t>(config.list_merge);
         c_config.list_merge_rules_json = config.list_merge_rules_json.empty() ? nullptr : config.list_merge_rules_json.c_str();
         c_config.title_pointer = config.title_pointer.empty() ? nullptr : config.title_pointer.c_str();
+        c_config.saved_store = config.saved_store.empty() ? nullptr : reinterpret_cast<const uint8_t*>(config.saved_store.data());
+        c_config.saved_store_len = config.saved_store.size();
         Replicant* raw_handle = nullptr;
         check(replicant_create(&c_config, &raw_handle));
         m_handle.reset(raw_handle);
@@ -279,6 +283,17 @@ public:
         return processed;
     }
 
+    /** The whole database as bytes, for a host that keeps it itself (Config::saved_store). */
+    std::string store_snapshot() const
+    {
+        uint8_t* bytes = nullptr;
+        size_t length = 0;
+        check(replicant_store_snapshot(raw(), &bytes, &length));
+        std::string snapshot(reinterpret_cast<const char*>(bytes), length);
+        replicant_bytes_free(bytes, length);
+        return snapshot;
+    }
+
     static std::string get_version() { return replicant_get_version(); }
 
 private:
@@ -333,6 +348,15 @@ inline SyncResult claim_enrollment(const std::string& base_url, const std::strin
     if (result == ReplicantSyncResult_Success)
         out_user_id = user_id;
     return result;
+}
+
+/** Stores credentials the host got from the server or kept itself; this binary's engines on
+    data_dir sign in with them. A wasm build needs it: its request_enrollment and claim_enrollment
+    always return ErrorConnection. */
+inline SyncResult set_credentials(const std::string& data_dir, const std::string& email, const std::string& user_id,
+                                  const std::string& api_key, const std::string& api_secret)
+{
+    return replicant_set_credentials(data_dir.c_str(), email.c_str(), user_id.c_str(), api_key.c_str(), api_secret.c_str());
 }
 
 /** Removes the stored credential (sign-out); this binary's engines on data_dir halt as not

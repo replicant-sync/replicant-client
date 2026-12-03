@@ -26,6 +26,7 @@ pub fn config(data_dir: &Path, server_url: &str) -> HostConfig {
         host_version: "3d".into(),
         list_merge: ListMergeConfig::default(),
         title_pointer: Some("/title".into()),
+        saved_store: None,
     }
 }
 

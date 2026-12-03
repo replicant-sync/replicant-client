@@ -7,6 +7,12 @@
 - Dependencies updated to clear the security audit (openssl, rustls, quinn and others).
   `serde_json` is pinned to 1.0.146 because later versions format floats differently, which would
   change the content hashes shared with the server.
+- Browser build (`wasm32-wasip1-threads`) for Reflex web apps: release asset
+  `replicant-sdk-<version>-web-wasm32.tar.gz` with `include/`, `lib/libreplicant_client_web.a`
+  and `js/replicant-ws.js`, the host's WebSocket import module. The store lives in memory.
+- C API 1.1: `ReplicantConfig.saved_store` opens a store from saved bytes (web only),
+  `replicant_store_snapshot` and `replicant_bytes_free` save it, and `replicant_set_credentials`
+  signs in where there is no enrollment flow.
 
 ## 0.7.2 - 2026-10-19
 

@@ -31,7 +31,7 @@ namespace replicant {
 /**
  * See `REPLICANT_ABI_VERSION_MAJOR`.
  */
-#define REPLICANT_ABI_VERSION_MINOR 0
+#define REPLICANT_ABI_VERSION_MINOR 1
 
 /**
  * Longest email, in bytes.
@@ -403,6 +403,14 @@ typedef struct ReplicantConfig {
    * run.
    */
   const char *title_pointer;
+  /**
+   * ABI 1.1. May be null. Bytes from `replicant_store_snapshot` to open, copied before
+   * `replicant_create` returns. Only for a library built without file access (wasm), where
+   * null opens an empty store; elsewhere the database is in `data_dir` and non-null is refused
+   * (`ErrorInvalidInput`).
+   */
+  const uint8_t *saved_store;
+  size_t saved_store_len;
 } ReplicantConfig;
 
 typedef struct ReplicantState {
@@ -862,6 +870,24 @@ ReplicantSyncResult replicant_process_events(struct Replicant *handle,
                                              uint32_t *out_processed_count);
 
 /**
+ * The whole database as bytes, for a host that keeps it itself (`ReplicantConfig.saved_store`).
+ * Includes unsent changes and the identity, not the credentials. Free the bytes with
+ * `replicant_bytes_free`.
+ *
+ * # Safety
+ * `handle` must be a live handle; the out pointers must be writable.
+ */
+ReplicantSyncResult replicant_store_snapshot(struct Replicant *handle,
+                                             uint8_t **out_bytes,
+                                             size_t *out_len);
+
+/**
+ * # Safety
+ * `bytes` and `len` must come from one `replicant_store_snapshot` call and not be freed twice.
+ */
+void replicant_bytes_free(uint8_t *bytes, size_t len);
+
+/**
  * # Safety
  * `s` must come from this library and not be freed twice.
  */
@@ -921,6 +947,22 @@ ReplicantSyncResult replicant_enroll_claim(const char *base_url,
                                            const char *token,
                                            char *out_user_id,
                                            size_t user_id_cap);
+
+/**
+ * Stores credentials the host got from the server itself, as `replicant_enroll_claim` does with
+ * its own. For a host that makes the enrollment requests (a wasm build, whose
+ * `replicant_enroll_*` calls always fail) or that keeps the credentials between runs.
+ * Returns `ErrorInvalidInput` for a missing or malformed argument and `ErrorDatabase` when
+ * `data_dir` cannot hold credentials.
+ *
+ * # Safety
+ * All pointers must be valid C strings.
+ */
+ReplicantSyncResult replicant_set_credentials(const char *data_dir,
+                                              const char *email,
+                                              const char *user_id,
+                                              const char *api_key,
+                                              const char *api_secret);
 
 /**
  * Removes the stored credentials (sign-out) and tells this process's engines on `data_dir`:
