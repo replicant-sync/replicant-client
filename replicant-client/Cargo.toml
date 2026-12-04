@@ -23,11 +23,20 @@ rand = "0.8"
 
 [target.'cfg(not(target_os = "wasi"))'.dependencies]
 tokio = { workspace = true }
-tokio-tungstenite = { version = "0.24", features = ["native-tls"] }
+tokio-tungstenite = "0.24"
 futures-util = { version = "0.3", features = ["sink"] }
 sqlx = { version = "0.9", features = ["runtime-tokio", "sqlite", "json", "uuid", "chrono", "tls-rustls"] }
 chacha20poly1305 = "0.10"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+
+# WebSocket TLS: the platform library where it has one, rustls on Android (no OpenSSL there).
+[target.'cfg(not(any(target_os = "wasi", target_os = "android")))'.dependencies]
+tokio-tungstenite = { version = "0.24", features = ["native-tls"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
+# Exactly one crypto provider, so rustls's default ClientConfig does not panic.
+rustls = { version = "0.23.47", default-features = false, features = ["ring", "std", "tls12"] }
 
 # No sockets, TLS or files: see web/.
 [target.'cfg(target_os = "wasi")'.dependencies]
