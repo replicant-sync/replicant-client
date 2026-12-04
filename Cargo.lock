@@ -1557,6 +1557,7 @@ dependencies = [
  "libsqlite3-sys",
  "rand 0.8.8",
  "reqwest",
+ "rustls",
  "serde",
  "serde_json",
  "serial_test",

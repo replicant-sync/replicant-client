@@ -35,6 +35,8 @@ tokio-tungstenite = { version = "0.24", features = ["native-tls"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
+# Exactly one crypto provider, so rustls's default ClientConfig does not panic.
+rustls = { version = "0.23.47", default-features = false, features = ["ring", "std", "tls12"] }
 
 # No sockets, TLS or files: see web/.
 [target.'cfg(target_os = "wasi")'.dependencies]

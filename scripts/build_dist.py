@@ -30,7 +30,10 @@ def android_env(target: str) -> dict[str, str]:
     if not ndk:
         print("[FAIL] Set ANDROID_NDK_HOME to the Android NDK root.")
         sys.exit(1)
-    host = {"Darwin": "darwin-x86_64", "Linux": "linux-x86_64"}[platform.system()]
+    host = {"Darwin": "darwin-x86_64", "Linux": "linux-x86_64"}.get(platform.system())
+    if not host:
+        print(f"[FAIL] Unsupported host for --target: {platform.system()} (needs macOS or Linux).")
+        sys.exit(1)
     bin_dir = Path(ndk) / "toolchains" / "llvm" / "prebuilt" / host / "bin"
     clang = str(bin_dir / f"{target}{ANDROID_API_LEVEL}-clang")
     key = target.replace("-", "_")
@@ -126,6 +129,9 @@ def main():
         if lib.exists():
             shutil.copy(lib, dist / "lib" / lib.name)
             print(f"[OK] {lib_type} copied to dist/lib/")
+        elif args.target:
+            print(f"[FAIL] {lib_path} not found. Build it first or drop --skip-build.")
+            sys.exit(1)
 
     # Get version from Cargo
     print("Adding version information...")

@@ -13,7 +13,7 @@ Android ships a static library per ABI (`android-arm64`, `android-x86_64` releas
 
     ANDROID_NDK_HOME=<sdk>/ndk/28.2.13676358 python3 scripts/build_dist.py --target aarch64-linux-android
 
-The static library contains the bundled SQLite amalgamation (SQLite 3.46.0 today, through `libsqlite3-sys` 0.30.1) and exports its `sqlite3_*` C API. Code linked into the same binary must use that SQLite and not link a second copy; entonal-common's `Migration.cpp` and IndieKey's SQLiteCpp already do. These symbols are not part of the replicant ABI, and the SQLite version may change in any release. The shared library exports only the `replicant_*` functions.
+The static library contains the bundled SQLite amalgamation (SQLite 3.54.1 today, through `libsqlite3-sys` 0.40.0) and exports its `sqlite3_*` C API. Code linked into the same binary must use that SQLite and not link a second copy; entonal-common's `Migration.cpp` and IndieKey's SQLiteCpp already do. These symbols are not part of the replicant ABI, and the SQLite version may change in any release. The shared library exports only the `replicant_*` functions.
 
 ## C API
 
