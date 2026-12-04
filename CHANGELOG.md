@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.8.2 - 2026-12-04
 
 - Android: release assets `replicant-sdk-<version>-android-arm64.tar.gz` and `-android-x86_64.tar.gz`
   with `include/` and the static `lib/libreplicant_client.a`, built for API level 28. WebSocket TLS on

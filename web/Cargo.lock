@@ -1405,7 +1405,7 @@ dependencies = [
 
 [[package]]
 name = "replicant-client"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "cbindgen",
  "chacha20poly1305",
