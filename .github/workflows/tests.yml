@@ -131,7 +131,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        # ubuntu-24.04, as release.yml builds linux-x64 there (see scripts/check_linux_relocations.sh)
+        os: [ubuntu-24.04, macos-latest, windows-latest]
     env:
       SQLX_OFFLINE: true
       MACOSX_DEPLOYMENT_TARGET: '11.0'

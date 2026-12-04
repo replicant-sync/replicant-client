@@ -18,10 +18,10 @@ fi
 
 found=0
 for library in "$@"; do
-    # objdump -dr prints each relocation on the line after its instruction.
-    count=$(objdump -dr "$library" | awk '
+    # objdump -drw prints each relocation on the line after its instruction (-w keeps long instructions on one line).
+    count=$(objdump -drw "$library" | awk '
         /\tpushq? +.*\(%rip\)/ { push = 1; next }
-        push && /R_X86_64_GOTPCRELX/ { n++ }
+        push && /R_X86_64_(REX_)?GOTPCRELX/ { n++ }
         { push = 0 }
         END { print n + 0 }')
     if [ "$count" -ne 0 ]; then
