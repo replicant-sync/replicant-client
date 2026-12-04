@@ -183,6 +183,51 @@ jobs:
           replicant-sdk-${{ env.SDK_VERSION }}-windows-x64-dynamic-crt.zip
         retention-days: 7
 
+  build-android:
+    name: Build SDK (Android)
+    runs-on: ubuntu-24.04
+    env:
+      SQLX_OFFLINE: true
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Install Rust
+      uses: dtolnay/rust-toolchain@stable
+      with:
+        targets: aarch64-linux-android,x86_64-linux-android
+
+    - name: Cache cargo
+      uses: actions/cache@v4
+      with:
+        path: |
+          ~/.cargo/registry
+          ~/.cargo/git
+          target
+        key: android-cargo-${{ hashFiles('**/Cargo.lock') }}
+
+    # Pinned to NDK r28c, the one local builds use; the image's preinstalled NDKs change with it.
+    - name: Install Android NDK
+      run: |
+        "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;28.2.13676358" > /dev/null
+        echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
+
+    # build_dist.py sets the NDK clang (API 28), llvm-ar and linker for each target.
+    - name: Build SDK (Android)
+      run: |
+        python3 scripts/build_dist.py --target aarch64-linux-android
+        tar -czvf replicant-sdk-${{ env.SDK_VERSION }}-android-arm64.tar.gz -C dist .
+        python3 scripts/build_dist.py --target x86_64-linux-android
+        tar -czvf replicant-sdk-${{ env.SDK_VERSION }}-android-x86_64.tar.gz -C dist .
+
+    - uses: actions/upload-artifact@v4
+      with:
+        name: replicant-sdk-android
+        path: |
+          replicant-sdk-${{ env.SDK_VERSION }}-android-arm64.tar.gz
+          replicant-sdk-${{ env.SDK_VERSION }}-android-x86_64.tar.gz
+        retention-days: 7
+
   build-web:
     name: Build SDK (web)
     runs-on: ubuntu-latest
@@ -227,7 +272,7 @@ jobs:
 
   create-release:
     name: Create GitHub Release
-    needs: [build-dist, build-web]
+    needs: [build-dist, build-android, build-web]
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
     permissions:
@@ -250,6 +295,7 @@ jobs:
           artifacts/replicant-sdk-linux-arm64/*
           artifacts/replicant-sdk-macos/*
           artifacts/replicant-sdk-windows/*
+          artifacts/replicant-sdk-android/*
           artifacts/replicant-sdk-web/*
         generate_release_notes: true
       env:
