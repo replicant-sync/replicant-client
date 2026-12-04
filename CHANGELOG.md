@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.8.1 - 2026-12-04
+
+Packaging release: no API or behaviour change.
+
+- Linux x64: the 0.8.0 library crashed apps linked with Ubuntu 24.04's GNU ld (2.42) on their first
+  database open. It was built on Ubuntu 26.04, whose assembler marks a push in the bundled SQLite in a
+  way ld 2.42 links as a call. The linux-x64 archive is built on Ubuntu 24.04 again, and the release
+  fails if the library has such a push (`scripts/check_linux_relocations.sh`). Other platforms are
+  unchanged.
+
 ## 0.8.0 - 2026-12-03
 
 - The bundled SQLite is now 3.54.1 (was 3.46.0), via sqlx 0.9 and `libsqlite3-sys` 0.40. This fixes
