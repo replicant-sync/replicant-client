@@ -616,6 +616,8 @@ ReplicantSyncResult replicant_delete_document(struct Replicant *handle, const ch
  * - `read_only` (bool): the server marked it read-only (a publication); writes are refused.
  * - `frozen` (bool): a following publication the author stopped sharing; it no longer updates.
  * - `visibility` (string): `public` (curated or read-only) or `private`.
+ * - `scopes` (array of strings): the sync scopes it is in, sorted, e.g. `["own"]`,
+ *   `["collection:curated"]` or `["collection:added:<user id>"]`; empty when none is recorded.
  * - `source_doc_id`, `derived_from` (string or null): ids of the documents it came from.
  * - `created_at`, `updated_at` (string): RFC 3339 in UTC, e.g.
  *   `2026-10-01T07:51:25.301096+00:00`. Times on this device: when the document was first

@@ -337,6 +337,7 @@ fn documents_round_trip_through_writes_and_reads() {
             "id",
             "owner_id",
             "read_only",
+            "scopes",
             "source_doc_id",
             "title",
             "updated_at",

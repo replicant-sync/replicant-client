@@ -558,6 +558,7 @@ mod tests {
             read_only: false,
             frozen: false,
             visibility: "private",
+            scopes: vec![],
             source_doc_id: None,
             derived_from: None,
             created_at: "c".into(),
