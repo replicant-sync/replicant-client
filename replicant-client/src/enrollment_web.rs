@@ -13,6 +13,8 @@ pub enum EnrollError {
     InvalidResponse,
     #[error("insecure base_url")]
     InsecureUrl,
+    #[error("base_url must be an origin: a scheme, host and optional port")]
+    NotAnOrigin,
 }
 
 pub async fn request(_base_url: &str, _email: &str) -> Result<(), EnrollError> {

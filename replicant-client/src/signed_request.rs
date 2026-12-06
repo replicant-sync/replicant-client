@@ -45,8 +45,25 @@ pub struct Response {
     pub body: String,
 }
 
-/// Sends one signed request to `base_url` (validated as enrollment does) and returns any status
-/// with its body. A non-empty `body` is sent as `application/json`. Never follows redirects.
+/// `base_url` as `scheme://host[:port]`, so the path the server receives is the signed one.
+#[cfg(not(target_os = "wasi"))]
+fn origin(base_url: &str) -> Result<String, EnrollError> {
+    enrollment::validate_url(base_url)?;
+    let url = url::Url::parse(base_url).map_err(|_| EnrollError::InsecureUrl)?;
+    if !matches!(url.path(), "" | "/")
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return Err(EnrollError::NotAnOrigin);
+    }
+    Ok(url.origin().ascii_serialization())
+}
+
+/// Sends one signed request to `base_url`, an origin validated as enrollment does, and returns
+/// any status with its body. A non-empty `body` is sent as `application/json`. Never follows
+/// redirects.
 #[cfg(not(target_os = "wasi"))]
 pub async fn send(
     base_url: &str,
@@ -55,10 +72,10 @@ pub async fn send(
     path_with_query: &str,
     body: &str,
 ) -> Result<Response, EnrollError> {
-    enrollment::validate_url(base_url)?;
+    let origin = origin(base_url)?;
     let method = reqwest::Method::from_bytes(method.as_bytes())
         .map_err(|error| EnrollError::Http(error.to_string()))?;
-    let url = format!("{}{path_with_query}", base_url.trim_end_matches('/'));
+    let url = format!("{origin}{path_with_query}");
     let headers = headers(
         auth,
         crate::store::now_unix(),
@@ -246,6 +263,43 @@ mod tests {
             let received = &server.received_requests().await.unwrap()[0];
             assert!(received.headers.get("content-type").is_none());
             assert!(received.body.is_empty());
+        }
+
+        #[tokio::test]
+        async fn send_refuses_a_base_url_that_is_not_an_origin() {
+            let server = MockServer::start().await;
+            let uri = server.uri();
+            for base_url in [
+                format!("{uri}/app"),
+                format!("{uri}/app/"),
+                format!("{uri}//"),
+                format!("{uri}?q=1"),
+                format!("{uri}/?"),
+                format!("{uri}/#f"),
+                uri.replace("://", "://user@"),
+                uri.replace("://", "://:pw@"),
+            ] {
+                assert!(
+                    matches!(
+                        send(&base_url, &auth(), "GET", "/api/v1/added", "").await,
+                        Err(EnrollError::NotAnOrigin)
+                    ),
+                    "{base_url}"
+                );
+            }
+            assert!(server.received_requests().await.unwrap().is_empty());
+        }
+
+        #[test]
+        fn the_origin_drops_a_trailing_slash() {
+            assert_eq!(
+                origin("https://example.com/").unwrap(),
+                "https://example.com"
+            );
+            assert_eq!(
+                origin("http://127.0.0.1:8080").unwrap(),
+                "http://127.0.0.1:8080"
+            );
         }
 
         #[tokio::test]

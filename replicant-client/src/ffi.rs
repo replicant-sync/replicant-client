@@ -1582,7 +1582,8 @@ pub unsafe extern "C" fn replicant_enroll_claim(
                 .block_on(crate::enrollment::claim(&base_url, &request_email, &token))
                 .map_err(|error| match error {
                     crate::enrollment::EnrollError::InvalidToken => SyncResult::ErrorTokenRejected,
-                    crate::enrollment::EnrollError::InsecureUrl => SyncResult::ErrorInvalidInput,
+                    crate::enrollment::EnrollError::InsecureUrl
+                    | crate::enrollment::EnrollError::NotAnOrigin => SyncResult::ErrorInvalidInput,
                     crate::enrollment::EnrollError::InvalidResponse => {
                         SyncResult::ErrorSerialization
                     }
@@ -1758,13 +1759,15 @@ pub unsafe extern "C" fn replicant_sign_request(
 }
 
 /// Signs one request as `replicant_sign_request` does and sends it to `base_url` (an origin, e.g.
-/// "https://example.com") + `path_with_query`, with `content-type: application/json` when `body` is not empty. Writes the
-/// HTTP status and response body for every response, 4xx and 5xx included; free the body with
-/// `replicant_string_free`. Redirects are not followed. Not in a build without sockets (wasm).
+/// "https://example.com") + `path_with_query`, with `content-type: application/json` when `body`
+/// is not empty. Writes the HTTP status and response body for every response, 4xx and 5xx
+/// included; free the body with `replicant_string_free`. Redirects are not followed. Not in a
+/// build without sockets (wasm).
 /// Results:
 /// - `Success`: the server answered; read `*out_status`.
 /// - `ErrorInvalidInput`: as for `replicant_sign_request`, or a `base_url` that is not https
-///   (`http://localhost` and `http://127.0.0.1` excepted). The server is not contacted.
+///   (`http://localhost` and `http://127.0.0.1` excepted) or has a path, query, fragment or user
+///   info. The server is not contacted.
 /// - `ErrorNotSignedIn`, `ErrorDatabase`: as for `replicant_sign_request`.
 /// - `ErrorConnection`: the server could not be reached or timed out.
 /// - `ErrorSerialization`: the response body holds a NUL.
@@ -1818,7 +1821,8 @@ pub unsafe extern "C" fn replicant_signed_request(
                     &body,
                 ))
                 .map_err(|error| match error {
-                    crate::enrollment::EnrollError::InsecureUrl => SyncResult::ErrorInvalidInput,
+                    crate::enrollment::EnrollError::InsecureUrl
+                    | crate::enrollment::EnrollError::NotAnOrigin => SyncResult::ErrorInvalidInput,
                     _ => SyncResult::ErrorConnection,
                 })
         })
@@ -1948,18 +1952,14 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_restored_document_is_uploaded_without_another_write() {
+    /// A handle on `data_dir`, signed in as `ME`, syncing with `server_url`.
+    fn signed_in_handle(data_dir: &std::path::Path, server_url: &str) -> *mut Replicant {
         use crate::credentials::Credentials;
-        use crate::driver::test_server::ScriptedServer;
         use crate::secret_store;
-        use crate::store::test_support::{exec, ME};
+        use crate::store::test_support::ME;
 
-        let server_runtime = Runtime::new().unwrap();
-        let server = server_runtime.block_on(ScriptedServer::start(ME));
-        let dir = tempfile::tempdir().unwrap();
         secret_store::store(
-            dir.path(),
+            data_dir,
             &Credentials {
                 api_key: "k1".into(),
                 secret: "rps_test".into(),
@@ -1969,9 +1969,9 @@ mod tests {
         )
         .unwrap();
         let strings = [
-            dir.path().to_str().unwrap(),
+            data_dir.to_str().unwrap(),
             "replicant.sqlite3",
-            server.url.as_str(),
+            server_url,
             "a@b.c",
             "Test Host",
             "1.0",
@@ -1997,6 +1997,51 @@ mod tests {
             unsafe { replicant_create(&config, &mut handle) },
             SyncResult::Success
         );
+        handle
+    }
+
+    #[test]
+    fn signed_request_ffi_is_callable_from_within_a_runtime() {
+        // The request runs on its own thread; the insecure and non-origin URLs fail before any
+        // network traffic.
+        let dir = tempfile::tempdir().unwrap();
+        let handle = signed_in_handle(dir.path(), "ws://127.0.0.1:9");
+        let (method, path) = (CString::new("GET").unwrap(), CString::new("/").unwrap());
+        let caller = Runtime::new().unwrap();
+        for base_url in ["http://example.com", "https://example.com/app"] {
+            let base_url = CString::new(base_url).unwrap();
+            let mut status = -1;
+            let mut body = ptr::null_mut();
+            let result = caller.block_on(async {
+                unsafe {
+                    replicant_signed_request(
+                        handle,
+                        base_url.as_ptr(),
+                        method.as_ptr(),
+                        path.as_ptr(),
+                        ptr::null(),
+                        &mut status,
+                        &mut body,
+                    )
+                }
+            });
+            assert_eq!(
+                (result, status, body),
+                (SyncResult::ErrorInvalidInput, 0, ptr::null_mut())
+            );
+        }
+        assert!(unsafe { replicant_destroy_and_wait(handle, 10_000) });
+    }
+
+    #[test]
+    fn a_restored_document_is_uploaded_without_another_write() {
+        use crate::driver::test_server::ScriptedServer;
+        use crate::store::test_support::{exec, ME};
+
+        let server_runtime = Runtime::new().unwrap();
+        let server = server_runtime.block_on(ScriptedServer::start(ME));
+        let dir = tempfile::tempdir().unwrap();
+        let handle = signed_in_handle(dir.path(), &server.url);
         let replicant = unsafe { &*handle };
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         while replicant.handle.state().sync != SyncView::Live {

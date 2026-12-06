@@ -1019,13 +1019,15 @@ ReplicantSyncResult replicant_sign_request(struct Replicant *handle,
 #if !defined(__wasi__)
 /**
  * Signs one request as `replicant_sign_request` does and sends it to `base_url` (an origin, e.g.
- * "https://example.com") + `path_with_query`, with `content-type: application/json` when `body` is not empty. Writes the
- * HTTP status and response body for every response, 4xx and 5xx included; free the body with
- * `replicant_string_free`. Redirects are not followed. Not in a build without sockets (wasm).
+ * "https://example.com") + `path_with_query`, with `content-type: application/json` when `body`
+ * is not empty. Writes the HTTP status and response body for every response, 4xx and 5xx
+ * included; free the body with `replicant_string_free`. Redirects are not followed. Not in a
+ * build without sockets (wasm).
  * Results:
  * - `Success`: the server answered; read `*out_status`.
  * - `ErrorInvalidInput`: as for `replicant_sign_request`, or a `base_url` that is not https
- *   (`http://localhost` and `http://127.0.0.1` excepted). The server is not contacted.
+ *   (`http://localhost` and `http://127.0.0.1` excepted) or has a path, query, fragment or user
+ *   info. The server is not contacted.
  * - `ErrorNotSignedIn`, `ErrorDatabase`: as for `replicant_sign_request`.
  * - `ErrorConnection`: the server could not be reached or timed out.
  * - `ErrorSerialization`: the response body holds a NUL.

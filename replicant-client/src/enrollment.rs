@@ -12,6 +12,8 @@ pub enum EnrollError {
     InvalidResponse,
     #[error("insecure base_url: https:// is required (localhost/127.0.0.1 excepted)")]
     InsecureUrl,
+    #[error("base_url must be an origin: a scheme, host and optional port")]
+    NotAnOrigin,
 }
 
 pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
