@@ -3,6 +3,7 @@
 #include "replicant.h"
 
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -46,12 +47,20 @@ private:
             case ReplicantSyncResult_ErrorDocumentGone: return "The document was deleted";
             case ReplicantSyncResult_ErrorBufferTooSmall: return "A buffer is too small";
             case ReplicantSyncResult_ErrorTokenRejected: return "The enrollment code was refused";
+            case ReplicantSyncResult_ErrorNotSignedIn: return "Not signed in";
             case ReplicantSyncResult_ErrorUnknown: return "Unknown error";
             default: return "Unrecognized result";
         }
     }
 
     SyncResult m_result;
+};
+
+/** A web API response; every status, 4xx and 5xx included. */
+struct HttpResponse
+{
+    int status = 0;
+    std::string body;
 };
 
 /**
@@ -302,6 +311,34 @@ public:
         return snapshot;
     }
 
+    /** The four x-replicant-* headers that sign one request to the host's web API with the
+        stored credential (see replicant_sign_request): an upper-case method, the path with its
+        query exactly as sent and the exact body (empty for none). Throws SyncException with
+        ReplicantSyncResult_ErrorNotSignedIn when no one is signed in. */
+    std::map<std::string, std::string> sign_request(const std::string& method, const std::string& path,
+                                                    const std::string& body) const
+    {
+        char* json = nullptr;
+        check(replicant_sign_request(raw(), method.c_str(), path.c_str(), body.c_str(), &json));
+        return parse_headers(take_string(json));
+    }
+
+#if !defined(__wasi__)
+    /** Signs the request as sign_request does and sends it to base_url + path (see
+        replicant_signed_request). Blocks for the HTTP round trip: never call it from an audio or
+        UI thread. Throws SyncException; ReplicantSyncResult_ErrorConnection when the server
+        cannot be reached. */
+    HttpResponse signed_request(const std::string& base_url, const std::string& method, const std::string& path,
+                                const std::string& body) const
+    {
+        int32_t status = 0;
+        char* response_body = nullptr;
+        check(replicant_signed_request(raw(), base_url.c_str(), method.c_str(), path.c_str(), body.c_str(), &status,
+                                       &response_body));
+        return {status, take_string(response_body)};
+    }
+#endif
+
     static std::string get_version() { return replicant_get_version(); }
 
 private:
@@ -322,6 +359,43 @@ private:
         if (owned == nullptr)
             return {};
         return std::string(owned.get());
+    }
+
+    /** Reads one JSON string starting at or after `at` and leaves `at` past its closing quote. */
+    static std::string read_json_string(const std::string& json, size_t& at)
+    {
+        at = json.find('"', at);
+        if (at == std::string::npos)
+            throw SyncException(ReplicantSyncResult_ErrorSerialization);
+        std::string text;
+        for (++at; at < json.size() && json[at] != '"'; ++at)
+        {
+            if (json[at] == '\\')
+            {
+                ++at;
+                // Header values never need the other escapes.
+                if (at == json.size() || (json[at] != '"' && json[at] != '\\' && json[at] != '/'))
+                    throw SyncException(ReplicantSyncResult_ErrorSerialization);
+            }
+            text += json[at];
+        }
+        if (at == json.size())
+            throw SyncException(ReplicantSyncResult_ErrorSerialization);
+        ++at;
+        return text;
+    }
+
+    /** The flat JSON object of strings that replicant_sign_request writes. */
+    static std::map<std::string, std::string> parse_headers(const std::string& json)
+    {
+        std::map<std::string, std::string> headers;
+        size_t at = 0;
+        while (json.find('"', at) != std::string::npos)
+        {
+            const std::string name = read_json_string(json, at);
+            headers[name] = read_json_string(json, at);
+        }
+        return headers;
     }
 
     Replicant* raw() const { return m_handle.get(); }

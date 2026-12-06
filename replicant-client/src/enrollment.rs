@@ -14,12 +14,12 @@ pub enum EnrollError {
     InsecureUrl,
 }
 
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Requires `https://`, except `http://localhost` / `http://127.0.0.1`
 /// (any port) for tests and local dev.
-fn validate_url(base_url: &str) -> Result<(), EnrollError> {
+pub(crate) fn validate_url(base_url: &str) -> Result<(), EnrollError> {
     let parsed = url::Url::parse(base_url).map_err(|_| EnrollError::InsecureUrl)?;
     match parsed.scheme().to_ascii_lowercase().as_str() {
         "https" => Ok(()),
@@ -31,7 +31,7 @@ fn validate_url(base_url: &str) -> Result<(), EnrollError> {
     }
 }
 
-fn build_client(connect_timeout: Duration, timeout: Duration) -> reqwest::Client {
+pub(crate) fn build_client(connect_timeout: Duration, timeout: Duration) -> reqwest::Client {
     // Never follow redirects: a redirect to another host (or an https→http
     // downgrade) would re-send the email and token to a URL we never
     // validated.
@@ -47,7 +47,7 @@ fn build_client(connect_timeout: Duration, timeout: Duration) -> reqwest::Client
 /// (e.g. "error sending request for url (...)"); surface it explicitly via
 /// `is_timeout()` so callers can distinguish timeouts from other transport
 /// failures without string-matching reqwest's undocumented wording.
-fn map_request_error(e: reqwest::Error) -> EnrollError {
+pub(crate) fn map_request_error(e: reqwest::Error) -> EnrollError {
     if e.is_timeout() {
         EnrollError::Http(format!("request timed out: {e}"))
     } else {

@@ -276,7 +276,8 @@ enum ReplicantSyncResult
   ReplicantSyncResult_Success = 0,
   ReplicantSyncResult_ErrorInvalidInput = -1,
   /**
-   * Enrollment only: the server could not be reached, or answered with an unexpected status.
+   * Enrollment and `replicant_signed_request`: the server could not be reached or timed out.
+   * Enrollment also returns it when the server answered with an unexpected status.
    */
   ReplicantSyncResult_ErrorConnection = -2,
   ReplicantSyncResult_ErrorDatabase = -3,
@@ -335,6 +336,11 @@ enum ReplicantSyncResult
    * The server refused the enrollment code (wrong or expired): ask for a new one.
    */
   ReplicantSyncResult_ErrorTokenRejected = -16,
+  /**
+   * No credentials are stored (or ones stored by 0.6 without an email, and no config email):
+   * sign in first.
+   */
+  ReplicantSyncResult_ErrorNotSignedIn = -17,
   ReplicantSyncResult_ErrorUnknown = -99,
 };
 #ifndef __cplusplus
@@ -986,6 +992,57 @@ ReplicantSyncResult replicant_set_credentials(const char *data_dir,
  * Valid C string.
  */
 ReplicantSyncResult replicant_clear_credentials(const char *data_dir);
+
+/**
+ * Signs one request to the host's web API with the stored credential, for a host that sends it
+ * itself. Writes a JSON object of the four headers to send with it: `x-replicant-api-key`,
+ * `x-replicant-timestamp` (Unix seconds, now), `x-replicant-email` and `x-replicant-signature`.
+ * The api key and secret never leave the library. `method` is upper case, e.g. "POST";
+ * `path_with_query` starts with `/`, e.g. "/api/v1/added?page=2", exactly as sent; `body` is
+ * the exact body sent, null or "" for none. Results:
+ * - `ErrorInvalidInput`: a null or non-UTF-8 argument, a method that is not upper case, or a
+ *   path that does not start with `/` or holds whitespace or control characters.
+ * - `ErrorNotSignedIn`: no credentials are stored.
+ * - `ErrorDatabase`: the stored credentials cannot be read right now.
+ *
+ * # Safety
+ * Valid handle, C strings (`body` may be null) and out pointer; free the result with
+ * `replicant_string_free`.
+ */
+ReplicantSyncResult replicant_sign_request(struct Replicant *handle,
+                                           const char *method,
+                                           const char *path_with_query,
+                                           const char *body,
+                                           char **out_headers_json);
+
+#if !defined(__wasi__)
+/**
+ * Signs one request as `replicant_sign_request` does and sends it to `base_url` (an origin, e.g.
+ * "https://example.com") + `path_with_query`, with `content-type: application/json` when `body` is not empty. Writes the
+ * HTTP status and response body for every response, 4xx and 5xx included; free the body with
+ * `replicant_string_free`. Redirects are not followed. Not in a build without sockets (wasm).
+ * Results:
+ * - `Success`: the server answered; read `*out_status`.
+ * - `ErrorInvalidInput`: as for `replicant_sign_request`, or a `base_url` that is not https
+ *   (`http://localhost` and `http://127.0.0.1` excepted). The server is not contacted.
+ * - `ErrorNotSignedIn`, `ErrorDatabase`: as for `replicant_sign_request`.
+ * - `ErrorConnection`: the server could not be reached or timed out.
+ * - `ErrorSerialization`: the response body holds a NUL.
+ *
+ * Blocks the calling thread for the HTTP round trip (up to about 10 s to connect and 30 s for
+ * the request); never call it from an audio or UI thread.
+ *
+ * # Safety
+ * Valid handle, C strings (`body` may be null) and out pointers.
+ */
+ReplicantSyncResult replicant_signed_request(struct Replicant *handle,
+                                             const char *base_url,
+                                             const char *method,
+                                             const char *path_with_query,
+                                             const char *body,
+                                             int32_t *out_status,
+                                             char **out_body);
+#endif
 
 #ifdef __cplusplus
 } // extern "C"

@@ -97,6 +97,7 @@ pub enum OpenError {
 
 struct Shared {
     config: HostConfig,
+    credentials: CredentialLoader,
     engine: Engine,
     fanout: Arc<Mutex<FanOut>>,
     fanout_task: JoinHandle<()>,
@@ -121,11 +122,12 @@ impl Shared {
         runtime.enable_time();
         let runtime = runtime.build()?;
         let (events_tx, events_rx) = mpsc::unbounded_channel();
+        let credentials = credential_loader(data_dir, config.fallback_email.clone());
         let engine_config = EngineConfig {
             server_url: config.server_url.clone(),
             host_app: config.host_app.clone(),
             host_version: config.host_version.clone(),
-            credentials: credential_loader(data_dir, config.fallback_email.clone()),
+            credentials: credentials.clone(),
             jitter_seed: rand::random(),
             list_merge: config.list_merge.clone(),
             title_pointer: config.title_pointer.clone(),
@@ -152,6 +154,7 @@ impl Shared {
         tests::after_fanout_spawn(&fanout);
         let shared = Shared {
             config,
+            credentials,
             engine,
             fanout,
             fanout_task,
@@ -295,6 +298,11 @@ impl Handle {
 
     pub fn state(&self) -> EngineState {
         self.shared().engine.state()
+    }
+
+    /// The stored credential with the email the engine joins with; `None` when signed out.
+    pub fn credentials(&self) -> std::io::Result<Option<JoinAuth>> {
+        (self.shared().credentials)()
     }
 
     /// Everything queued for this handle since the last call, oldest first.

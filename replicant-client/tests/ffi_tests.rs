@@ -1711,3 +1711,193 @@ fn restoring_a_list_field_restores_the_whole_list() {
     );
     close(handle);
 }
+
+fn store_credentials(dir: &Path, email: Option<&str>) -> (String, String) {
+    let (api_key, secret) = (
+        format!("rpa_{}", "b".repeat(64)),
+        format!("rps_{}", "a".repeat(64)),
+    );
+    secret_store::store(
+        dir,
+        &secret_store::Credentials {
+            api_key: api_key.clone(),
+            secret: secret.clone(),
+            user_id: Uuid::new_v4(),
+            email: email.map(str::to_string),
+        },
+    )
+    .unwrap();
+    (api_key, secret)
+}
+
+fn sign(
+    handle: *mut Replicant,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+) -> Result<Value, SyncResult> {
+    let body = body.map(c);
+    let mut out = ptr::dangling_mut::<c_char>();
+    let result = unsafe {
+        replicant_sign_request(
+            handle,
+            c(method).as_ptr(),
+            c(path).as_ptr(),
+            body.as_ref().map_or(ptr::null(), |body| body.as_ptr()),
+            &mut out,
+        )
+    };
+    if result == SyncResult::Success {
+        Ok(serde_json::from_str(&take_string(out)).unwrap())
+    } else {
+        assert!(out.is_null());
+        Err(result)
+    }
+}
+
+fn hmac_hex(secret: &str, message: &str) -> String {
+    use hmac::{Hmac, Mac};
+    let mut mac = Hmac::<sha2::Sha256>::new_from_slice(secret.as_bytes()).unwrap();
+    mac.update(message.as_bytes());
+    hex::encode(mac.finalize().into_bytes())
+}
+
+#[test]
+fn sign_request_returns_the_four_headers_for_the_stored_credential() {
+    let dir = tempfile::tempdir().unwrap();
+    let (api_key, secret) = store_credentials(dir.path(), Some("signer@example.com"));
+    let handle = open(dir.path());
+    let headers = sign(handle, "POST", "/api/v1/added", Some(r#"{"key":"k"}"#)).unwrap();
+    let timestamp = headers["x-replicant-timestamp"].as_str().unwrap();
+    assert_eq!(
+        headers,
+        json!({
+            "x-replicant-api-key": api_key,
+            "x-replicant-timestamp": timestamp,
+            "x-replicant-email": "signer@example.com",
+            "x-replicant-signature": hmac_hex(
+                &secret,
+                &format!("{timestamp}.signer@example.com.{api_key}.POST\n/api/v1/added\n{{\"key\":\"k\"}}")
+            ),
+        })
+    );
+    let unsigned_body = sign(handle, "GET", "/api/v1/added?page=2", None).unwrap();
+    let timestamp = unsigned_body["x-replicant-timestamp"].as_str().unwrap();
+    assert_eq!(
+        unsigned_body["x-replicant-signature"],
+        hmac_hex(
+            &secret,
+            &format!("{timestamp}.signer@example.com.{api_key}.GET\n/api/v1/added?page=2\n")
+        )
+    );
+    assert_eq!(
+        sign(handle, "post", "/api/v1/added", None),
+        Err(SyncResult::ErrorInvalidInput)
+    );
+    assert_eq!(
+        sign(handle, "POST", "api/v1/added", None),
+        Err(SyncResult::ErrorInvalidInput)
+    );
+    close(handle);
+}
+
+#[test]
+fn sign_request_uses_the_config_email_for_credentials_stored_without_one() {
+    let dir = tempfile::tempdir().unwrap();
+    store_credentials(dir.path(), None);
+    let handle = open(dir.path());
+    assert_eq!(
+        sign(handle, "GET", "/", None).unwrap()["x-replicant-email"],
+        "a@b.c"
+    );
+    close(handle);
+}
+
+#[test]
+fn signing_while_signed_out_is_not_signed_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let handle = open(dir.path());
+    assert_eq!(
+        sign(handle, "GET", "/api/v1/added", None),
+        Err(SyncResult::ErrorNotSignedIn)
+    );
+    let mut status = -1;
+    let mut body = ptr::dangling_mut::<c_char>();
+    assert_eq!(
+        unsafe {
+            replicant_signed_request(
+                handle,
+                c("https://example.com").as_ptr(),
+                c("GET").as_ptr(),
+                c("/api/v1/added").as_ptr(),
+                ptr::null(),
+                &mut status,
+                &mut body,
+            )
+        },
+        SyncResult::ErrorNotSignedIn
+    );
+    assert_eq!((status, body), (0, ptr::null_mut()));
+    close(handle);
+}
+
+#[test]
+fn signed_request_sends_the_signed_request_and_returns_any_status_and_body() {
+    use wiremock::matchers::{body_string, header, header_exists, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let dir = tempfile::tempdir().unwrap();
+    let (api_key, _) = store_credentials(dir.path(), Some("signer@example.com"));
+    let handle = open(dir.path());
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let server = runtime.block_on(async {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/v1/added"))
+            .and(header("x-replicant-api-key", api_key.as_str()))
+            .and(header("x-replicant-email", "signer@example.com"))
+            .and(header_exists("x-replicant-timestamp"))
+            .and(header_exists("x-replicant-signature"))
+            .and(header("content-type", "application/json"))
+            .and(body_string(r#"{"key":"k"}"#))
+            .respond_with(ResponseTemplate::new(409).set_body_string(r#"{"error":"exists"}"#))
+            .expect(1)
+            .mount(&server)
+            .await;
+        server
+    });
+    let send = |base_url: &str| {
+        let mut status = 0;
+        let mut body = ptr::null_mut();
+        let result = unsafe {
+            replicant_signed_request(
+                handle,
+                c(base_url).as_ptr(),
+                c("POST").as_ptr(),
+                c("/api/v1/added").as_ptr(),
+                c(r#"{"key":"k"}"#).as_ptr(),
+                &mut status,
+                &mut body,
+            )
+        };
+        (result, status, take_string(body))
+    };
+    assert_eq!(
+        send(&server.uri()),
+        (
+            SyncResult::Success,
+            409,
+            r#"{"error":"exists"}"#.to_string()
+        )
+    );
+    assert_eq!(
+        send("http://example.com"),
+        (SyncResult::ErrorInvalidInput, 0, "null".to_string())
+    );
+    assert_eq!(
+        send("http://127.0.0.1:9"),
+        (SyncResult::ErrorConnection, 0, "null".to_string())
+    );
+    runtime.block_on(server.verify());
+    close(handle);
+}

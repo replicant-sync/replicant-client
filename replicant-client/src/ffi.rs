@@ -22,7 +22,9 @@ use crate::events::{
     ReplicantSyncEventCallback,
 };
 use crate::host::{self, Handle, HostConfig, OpenError};
+use crate::signed_request;
 use crate::store::StoreError;
+use crate::transport::wire::JoinAuth;
 
 /// Opaque handle. Every call except `replicant_process_events`, the
 /// `replicant_register_*_callback` calls and the destroy calls is thread-safe; the first two run
@@ -78,7 +80,8 @@ fn guard(body: impl FnOnce() -> SyncResult) -> SyncResult {
 pub enum SyncResult {
     Success = 0,
     ErrorInvalidInput = -1,
-    /// Enrollment only: the server could not be reached, or answered with an unexpected status.
+    /// Enrollment and `replicant_signed_request`: the server could not be reached or timed out.
+    /// Enrollment also returns it when the server answered with an unexpected status.
     ErrorConnection = -2,
     ErrorDatabase = -3,
     ErrorSerialization = -4,
@@ -114,6 +117,9 @@ pub enum SyncResult {
     ErrorBufferTooSmall = -15,
     /// The server refused the enrollment code (wrong or expired): ask for a new one.
     ErrorTokenRejected = -16,
+    /// No credentials are stored (or ones stored by 0.6 without an email, and no config email):
+    /// sign in first.
+    ErrorNotSignedIn = -17,
     ErrorUnknown = -99,
 }
 
@@ -1669,6 +1675,164 @@ pub unsafe extern "C" fn replicant_clear_credentials(data_dir: *const c_char) ->
             }
             Err(_) => SyncResult::ErrorDatabase,
         }
+    })
+}
+
+// ===== Signed requests to the host's web API =====
+
+/// The handle's stored credential, as its engine joins with it.
+fn signing_credentials(replicant: &Replicant) -> Result<JoinAuth, SyncResult> {
+    match replicant.handle.credentials() {
+        Ok(Some(auth)) => Ok(auth),
+        Ok(None) => Err(SyncResult::ErrorNotSignedIn),
+        Err(_) => Err(SyncResult::ErrorDatabase),
+    }
+}
+
+/// The request line and body to sign; `None` for a missing or malformed argument. A null or
+/// empty body is a request without one.
+unsafe fn request_args<'a>(
+    method: *const c_char,
+    path_with_query: *const c_char,
+    body: *const c_char,
+) -> Option<(&'a str, &'a str, &'a str)> {
+    let (Some(method), Some(path_with_query), Ok(body)) = (
+        str_arg(method),
+        str_arg(path_with_query),
+        nullable_str_arg(body),
+    ) else {
+        return None;
+    };
+    signed_request::is_valid_request(method, path_with_query).then_some((
+        method,
+        path_with_query,
+        body.unwrap_or(""),
+    ))
+}
+
+/// Signs one request to the host's web API with the stored credential, for a host that sends it
+/// itself. Writes a JSON object of the four headers to send with it: `x-replicant-api-key`,
+/// `x-replicant-timestamp` (Unix seconds, now), `x-replicant-email` and `x-replicant-signature`.
+/// The api key and secret never leave the library. `method` is upper case, e.g. "POST";
+/// `path_with_query` starts with `/`, e.g. "/api/v1/added?page=2", exactly as sent; `body` is
+/// the exact body sent, null or "" for none. Results:
+/// - `ErrorInvalidInput`: a null or non-UTF-8 argument, a method that is not upper case, or a
+///   path that does not start with `/` or holds whitespace or control characters.
+/// - `ErrorNotSignedIn`: no credentials are stored.
+/// - `ErrorDatabase`: the stored credentials cannot be read right now.
+///
+/// # Safety
+/// Valid handle, C strings (`body` may be null) and out pointer; free the result with
+/// `replicant_string_free`.
+#[no_mangle]
+pub unsafe extern "C" fn replicant_sign_request(
+    handle: *mut Replicant,
+    method: *const c_char,
+    path_with_query: *const c_char,
+    body: *const c_char,
+    out_headers_json: *mut *mut c_char,
+) -> SyncResult {
+    guard(|| {
+        clear_out(out_headers_json);
+        if handle.is_null() || out_headers_json.is_null() {
+            return SyncResult::ErrorInvalidInput;
+        }
+        let Some((method, path_with_query, body)) = request_args(method, path_with_query, body)
+        else {
+            return SyncResult::ErrorInvalidInput;
+        };
+        let auth = match signing_credentials(&*handle) {
+            Ok(auth) => auth,
+            Err(result) => return result,
+        };
+        let headers = signed_request::headers(
+            &auth,
+            crate::store::now_unix(),
+            method,
+            path_with_query,
+            body,
+        );
+        write_json(out_headers_json, &headers)
+    })
+}
+
+/// Signs one request as `replicant_sign_request` does and sends it to `base_url` (an origin, e.g.
+/// "https://example.com") + `path_with_query`, with `content-type: application/json` when `body` is not empty. Writes the
+/// HTTP status and response body for every response, 4xx and 5xx included; free the body with
+/// `replicant_string_free`. Redirects are not followed. Not in a build without sockets (wasm).
+/// Results:
+/// - `Success`: the server answered; read `*out_status`.
+/// - `ErrorInvalidInput`: as for `replicant_sign_request`, or a `base_url` that is not https
+///   (`http://localhost` and `http://127.0.0.1` excepted). The server is not contacted.
+/// - `ErrorNotSignedIn`, `ErrorDatabase`: as for `replicant_sign_request`.
+/// - `ErrorConnection`: the server could not be reached or timed out.
+/// - `ErrorSerialization`: the response body holds a NUL.
+///
+/// Blocks the calling thread for the HTTP round trip (up to about 10 s to connect and 30 s for
+/// the request); never call it from an audio or UI thread.
+///
+/// # Safety
+/// Valid handle, C strings (`body` may be null) and out pointers.
+#[cfg(not(target_os = "wasi"))]
+#[no_mangle]
+pub unsafe extern "C" fn replicant_signed_request(
+    handle: *mut Replicant,
+    base_url: *const c_char,
+    method: *const c_char,
+    path_with_query: *const c_char,
+    body: *const c_char,
+    out_status: *mut i32,
+    out_body: *mut *mut c_char,
+) -> SyncResult {
+    guard(|| {
+        clear_out(out_body);
+        if handle.is_null() || out_status.is_null() || out_body.is_null() {
+            return SyncResult::ErrorInvalidInput;
+        }
+        *out_status = 0;
+        let (Some(base_url), Some((method, path_with_query, body))) = (
+            str_arg(base_url),
+            request_args(method, path_with_query, body),
+        ) else {
+            return SyncResult::ErrorInvalidInput;
+        };
+        let auth = match signing_credentials(&*handle) {
+            Ok(auth) => auth,
+            Err(result) => return result,
+        };
+        let (base_url, method, path_with_query, body) = (
+            base_url.to_string(),
+            method.to_string(),
+            path_with_query.to_string(),
+            body.to_string(),
+        );
+        let join_result = std::thread::spawn(move || {
+            let runtime = Runtime::new().map_err(|_| SyncResult::ErrorUnknown)?;
+            runtime
+                .block_on(signed_request::send(
+                    &base_url,
+                    &auth,
+                    &method,
+                    &path_with_query,
+                    &body,
+                ))
+                .map_err(|error| match error {
+                    crate::enrollment::EnrollError::InsecureUrl => SyncResult::ErrorInvalidInput,
+                    _ => SyncResult::ErrorConnection,
+                })
+        })
+        .join();
+        let response = match join_result {
+            Ok(Ok(response)) => response,
+            Ok(Err(result)) => return result,
+            Err(_) => return SyncResult::ErrorUnknown,
+        };
+        let Ok(response_body) = CString::new(response.body) else {
+            return SyncResult::ErrorSerialization;
+        };
+        *out_status = i32::from(response.status);
+        *out_body = response_body.into_raw();
+        SyncResult::Success
     })
 }
 
