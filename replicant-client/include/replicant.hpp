@@ -313,8 +313,9 @@ public:
 
     /** The four x-replicant-* headers that sign one request to the host's web API with the
         stored credential (see replicant_sign_request): an upper-case method, the path with its
-        query exactly as sent and the exact body (empty for none). Throws SyncException with
-        ReplicantSyncResult_ErrorNotSignedIn when no one is signed in. */
+        query exactly as sent, already percent-encoded and normalized, and the exact body (empty
+        for none). Throws SyncException with ReplicantSyncResult_ErrorNotSignedIn when no one is
+        signed in, and ReplicantSyncResult_ErrorInvalidInput for a path a URL parser would change. */
     std::map<std::string, std::string> sign_request(const std::string& method, const std::string& path,
                                                     const std::string& body) const
     {

@@ -8,14 +8,16 @@ use crate::enrollment::{self, EnrollError};
 use crate::transport::wire::JoinAuth;
 
 /// Whether the request line can be signed: an upper-case method and a path (with any query)
-/// starting with `/`, without spaces or control characters.
+/// starting with `/` that is already percent-encoded and normalized, so the server receives
+/// exactly the signed text.
 pub fn is_valid_request(method: &str, path_with_query: &str) -> bool {
     !method.is_empty()
         && method.bytes().all(|byte| byte.is_ascii_uppercase())
         && path_with_query.starts_with('/')
-        && path_with_query
-            .chars()
-            .all(|c| !c.is_whitespace() && !c.is_control())
+        && url::Url::parse(&format!("https://x{path_with_query}")).is_ok_and(|url| {
+            let query = url.query().map(|query| format!("?{query}"));
+            format!("{}{}", url.path(), query.unwrap_or_default()) == path_with_query
+        })
 }
 
 /// The four `x-replicant-*` headers. The signed body is
@@ -157,6 +159,18 @@ mod tests {
         assert!(!is_valid_request("POST", "api/v1/added"));
         assert!(!is_valid_request("POST", "/api/v1/added\nx"));
         assert!(!is_valid_request("POST", "/a b"));
+    }
+
+    #[test]
+    fn only_a_path_sent_exactly_as_given_is_signed() {
+        assert!(!is_valid_request("GET", "/a/{b}"));
+        assert!(!is_valid_request("GET", "/a?q=é"));
+        assert!(!is_valid_request("GET", "/a?q=\"x\""));
+        assert!(!is_valid_request("GET", "/a/../b"));
+        assert!(!is_valid_request("GET", "/a#f"));
+        assert!(!is_valid_request("GET", "/a\tb"));
+        assert!(is_valid_request("GET", "/a/%7Bb%7D?q=%C3%A9"));
+        assert!(is_valid_request("GET", "/"));
     }
 
     #[cfg(not(target_os = "wasi"))]

@@ -1714,10 +1714,11 @@ unsafe fn request_args<'a>(
 /// itself. Writes a JSON object of the four headers to send with it: `x-replicant-api-key`,
 /// `x-replicant-timestamp` (Unix seconds, now), `x-replicant-email` and `x-replicant-signature`.
 /// The api key and secret never leave the library. `method` is upper case, e.g. "POST";
-/// `path_with_query` starts with `/`, e.g. "/api/v1/added?page=2", exactly as sent; `body` is
+/// `path_with_query` starts with `/`, e.g. "/api/v1/added?page=2", and is sent exactly as given:
+/// already percent-encoded and normalized (no `{`, non-ASCII, `..` segments or `#`). `body` is
 /// the exact body sent, null or "" for none. Results:
 /// - `ErrorInvalidInput`: a null or non-UTF-8 argument, a method that is not upper case, or a
-///   path that does not start with `/` or holds whitespace or control characters.
+///   path that does not start with `/` or that a URL parser would encode or normalize.
 /// - `ErrorNotSignedIn`: no credentials are stored.
 /// - `ErrorDatabase`: the stored credentials cannot be read right now.
 ///
