@@ -411,6 +411,15 @@ typedef struct ReplicantConfig {
    */
   const uint8_t *saved_store;
   size_t saved_store_len;
+  /**
+   * May be null. Scopes to subscribe to besides `own` and `collection:curated`, one template
+   * per line (empty lines are ignored), e.g. "collection:added:{user_id}". Each must contain
+   * `{user_id}` exactly once, else `ErrorInvalidInput`; it is replaced by the user id of each
+   * join, and the scopes are subscribed only after a join. A scope the server refuses
+   * (`subscription_forbidden`) is dropped until the next join. Part of the shared-engine
+   * check (`ErrorConfigMismatch`).
+   */
+  const char *extra_scope_templates;
 } ReplicantConfig;
 
 typedef struct ReplicantState {

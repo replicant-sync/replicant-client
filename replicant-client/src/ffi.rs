@@ -159,6 +159,13 @@ pub struct ReplicantConfig {
     /// (`ErrorInvalidInput`).
     pub saved_store: *const u8,
     pub saved_store_len: usize,
+    /// May be null. Scopes to subscribe to besides `own` and `collection:curated`, one template
+    /// per line (empty lines are ignored), e.g. "collection:added:{user_id}". Each must contain
+    /// `{user_id}` exactly once, else `ErrorInvalidInput`; it is replaced by the user id of each
+    /// join, and the scopes are subscribed only after a join. A scope the server refuses
+    /// (`subscription_forbidden`) is dropped until the next join. Part of the shared-engine
+    /// check (`ErrorConfigMismatch`).
+    pub extra_scope_templates: *const c_char,
 }
 
 /// Merge policy for a list changed on both sides. `ReplicantListMerge_Full` is refused for now.
@@ -474,10 +481,11 @@ pub unsafe extern "C" fn replicant_create(
         else {
             return SyncResult::ErrorInvalidInput;
         };
-        let (Some(list_merge), Ok(fallback_email), Ok(title_pointer)) = (
+        let (Some(list_merge), Ok(fallback_email), Ok(title_pointer), Ok(extra_scope_templates)) = (
             list_merge_arg(config),
             nullable_str_arg(config.email),
             nullable_str_arg(config.title_pointer),
+            nullable_str_arg(config.extra_scope_templates),
         ) else {
             return SyncResult::ErrorInvalidInput;
         };
@@ -494,6 +502,12 @@ pub unsafe extern "C" fn replicant_create(
             title_pointer: title_pointer
                 .filter(|pointer| !pointer.is_empty())
                 .map(str::to_string),
+            extra_scope_templates: extra_scope_templates
+                .unwrap_or_default()
+                .lines()
+                .filter(|template| !template.is_empty())
+                .map(str::to_string)
+                .collect(),
             saved_store,
         };
         match host::attach(host_config) {
@@ -1746,7 +1760,7 @@ mod tests {
                 std::mem::size_of::<ReplicantConfig>(),
                 STATE_SIZE_V1_0
             ),
-            (80, 96, 16)
+            (80, 104, 16)
         );
     }
 
@@ -1811,6 +1825,7 @@ mod tests {
             title_pointer: ptr::null(),
             saved_store: ptr::null(),
             saved_store_len: 0,
+            extra_scope_templates: ptr::null(),
         };
         let mut handle = ptr::null_mut();
         assert_eq!(

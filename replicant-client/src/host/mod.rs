@@ -20,7 +20,9 @@ use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-use crate::driver::engine::{Command, CredentialLoader, Engine, EngineConfig, EngineError};
+use crate::driver::engine::{
+    check_scope_templates, Command, CredentialLoader, Engine, EngineConfig, EngineError,
+};
 use crate::engine::list_merge::ListMergeConfig;
 use crate::engine::machine::EngineState;
 use crate::secret_store;
@@ -55,6 +57,9 @@ pub struct HostConfig {
     pub list_merge: ListMergeConfig,
     /// JSON Pointer to each document's title; `None`: no titles. One per engine.
     pub title_pointer: Option<String>,
+    /// Scopes subscribed after every join, e.g. `collection:added:{user_id}`; each contains
+    /// `{user_id}` exactly once. One set per engine.
+    pub extra_scope_templates: Vec<String>,
     /// What an in-memory store opens with; only builds without file access use it.
     pub saved_store: Option<Vec<u8>>,
 }
@@ -68,6 +73,7 @@ impl HostConfig {
             && self.host_version == other.host_version
             && self.list_merge == other.list_merge
             && self.title_pointer == other.title_pointer
+            && self.extra_scope_templates == other.extra_scope_templates
     }
 }
 
@@ -123,6 +129,7 @@ impl Shared {
             jitter_seed: rand::random(),
             list_merge: config.list_merge.clone(),
             title_pointer: config.title_pointer.clone(),
+            extra_scope_templates: config.extra_scope_templates.clone(),
             #[cfg(target_os = "wasi")]
             saved_store: config.saved_store.clone(),
         };
@@ -177,6 +184,7 @@ impl Shared {
 /// from inside a tokio runtime.
 pub fn attach(config: HostConfig) -> Result<Handle, OpenError> {
     config.list_merge.validate().map_err(OpenError::Config)?;
+    check_scope_templates(&config.extra_scope_templates).map_err(OpenError::Config)?;
     if let Some(pointer) = config.title_pointer.as_deref() {
         if !is_json_pointer(pointer) {
             return Err(OpenError::Config(format!(

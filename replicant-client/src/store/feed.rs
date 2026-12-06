@@ -130,6 +130,15 @@ impl Store {
         Ok(())
     }
 
+    /// Subscribes to `scope` from cursor 0; a scope already subscribed keeps its cursor.
+    pub async fn subscribe(&self, scope: &str) -> StoreResult<()> {
+        sqlx::query("INSERT OR IGNORE INTO subscriptions (scope) VALUES (?)")
+            .bind(scope)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
     /// `Effect::DropSubscription`; no answer.
     pub async fn drop_subscription(&self, scope: &str) -> StoreResult<()> {
         sqlx::query("DELETE FROM subscriptions WHERE scope = ?")

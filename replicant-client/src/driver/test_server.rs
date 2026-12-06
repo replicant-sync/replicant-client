@@ -122,6 +122,9 @@ struct Model {
     user_agents: Vec<Option<String>>,
     outbound: Vec<mpsc::UnboundedSender<String>>,
     joined: HashSet<usize>,
+    /// Documents in scopes other than `own`, by scope: id, content and seq.
+    scoped: HashMap<String, Vec<(Uuid, Value, i64)>>,
+    forbidden: HashSet<String>,
 }
 
 pub(crate) struct ScriptedServer {
@@ -313,6 +316,23 @@ impl ScriptedServer {
         self.model().user_agents.clone()
     }
 
+    /// Another user's document in `scope`, which snapshots of that scope list; never pushed.
+    pub fn put_scoped_doc(&self, scope: &str, doc_id: Uuid, content: Value) {
+        let mut model = self.model();
+        model.seq += 1;
+        let seq = model.seq;
+        model
+            .scoped
+            .entry(scope.to_string())
+            .or_default()
+            .push((doc_id, content, seq));
+    }
+
+    /// Feeds and snapshots of `scope` answer `subscription_forbidden`.
+    pub fn forbid_scope(&self, scope: &str) {
+        self.model().forbidden.insert(scope.to_string());
+    }
+
     /// Closes every open connection from the server side, without a Close frame.
     pub fn drop_connections(&self) {
         self.kill.send_modify(|generation| *generation += 1);
@@ -345,6 +365,8 @@ impl Model {
             user_agents: Vec::new(),
             outbound: Vec::new(),
             joined: HashSet::new(),
+            scoped: HashMap::new(),
+            forbidden: HashSet::new(),
         }
     }
 
@@ -423,7 +445,20 @@ impl Model {
         seq
     }
 
+    fn forbidden(&self, payload: &Value) -> Option<(&'static str, Value)> {
+        let scope = payload["scope"].as_str()?;
+        self.forbidden.contains(scope).then(|| {
+            (
+                "error",
+                json!({"code": "subscription_forbidden", "is_fatal": false}),
+            )
+        })
+    }
+
     fn changes_since(&self, payload: &Value) -> (&'static str, Value) {
+        if let Some(refused) = self.forbidden(payload) {
+            return refused;
+        }
         let cursor = payload["cursor"].as_i64().unwrap_or(0);
         if payload["scope"] != "own" {
             return (
@@ -456,10 +491,27 @@ impl Model {
     }
 
     fn snapshot(&self, payload: &Value) -> (&'static str, Value) {
+        if let Some(refused) = self.forbidden(payload) {
+            return refused;
+        }
         if payload["scope"] != "own" {
+            let scoped = payload["scope"]
+                .as_str()
+                .and_then(|scope| self.scoped.get(scope))
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            let docs: Vec<Value> = scoped
+                .iter()
+                .map(|(doc_id, content, seq)| {
+                    let mut doc = self.envelope(*doc_id, &jsonb(content), *seq);
+                    doc["owner_id"] = json!(Uuid::from_u128(0x0E));
+                    doc
+                })
+                .collect();
+            let snapshot_seq = scoped.iter().map(|(_, _, seq)| *seq).max().unwrap_or(0);
             return (
                 "ok",
-                json!({"docs": [], "snapshot_seq": 0, "next_page_token": null}),
+                json!({"docs": docs, "snapshot_seq": snapshot_seq, "next_page_token": null}),
             );
         }
         let mut ids: Vec<Uuid> = self.docs.keys().copied().collect();

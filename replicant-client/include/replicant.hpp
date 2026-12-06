@@ -6,6 +6,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace replicant
 {
@@ -84,12 +85,15 @@ public:
         std::string title_pointer; ///< JSON Pointer to each document's title, e.g. "/title"; empty: no titles.
         std::string saved_store;   ///< From store_snapshot(), for a library built without file access (wasm);
                                    ///< empty: a new store. Elsewhere it must be empty (ErrorInvalidInput).
+        std::vector<std::string> extra_scope_templates; ///< e.g. "collection:added:{user_id}", subscribed after
+                                                        ///< each join with the user's id; each contains {user_id} once.
     };
 
     /** Opens the data dir (migrating it after an upgrade). Throws SyncException; its result()
         is ReplicantSyncResult_ErrorNewerSchema when a newer build migrated the database, and
         ReplicantSyncResult_ErrorInvalidInput for a list merge config the engine refuses
-        (ReplicantListMerge_Full, a malformed rule) or a title_pointer that is not a JSON Pointer. It is also ErrorInvalidInput when the
+        (ReplicantListMerge_Full, a malformed rule), a title_pointer that is not a JSON Pointer or an
+        extra scope template without exactly one {user_id}. It is also ErrorInvalidInput when the
         library's ABI major differs from this header's or its minor is older: the library and
         header were packaged from different versions. Call state() next. */
     explicit Client(const Config& config)
@@ -111,6 +115,10 @@ public:
         c_config.title_pointer = config.title_pointer.empty() ? nullptr : config.title_pointer.c_str();
         c_config.saved_store = config.saved_store.empty() ? nullptr : reinterpret_cast<const uint8_t*>(config.saved_store.data());
         c_config.saved_store_len = config.saved_store.size();
+        std::string extra_scope_templates;
+        for (const auto& scope_template : config.extra_scope_templates)
+            extra_scope_templates += scope_template + '\n';
+        c_config.extra_scope_templates = extra_scope_templates.empty() ? nullptr : extra_scope_templates.c_str();
         Replicant* raw_handle = nullptr;
         check(replicant_create(&c_config, &raw_handle));
         m_handle.reset(raw_handle);

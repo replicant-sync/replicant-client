@@ -37,6 +37,8 @@ mod e2e_tests;
 #[cfg(test)]
 mod event_tests;
 #[cfg(test)]
+mod extra_scope_tests;
+#[cfg(test)]
 mod owner_support;
 #[cfg(test)]
 mod storm_tests;
@@ -48,6 +50,21 @@ const COMMAND_BUFFER: usize = 32;
 const LOG_TICK: Duration = Duration::from_millis(250);
 /// While connected, the stored credentials are read every this many ticks (once a second).
 const SIGNED_IN_CHECK_TICKS: u32 = 4;
+
+const USER_ID_PLACEHOLDER: &str = "{user_id}";
+
+/// Each extra scope template must contain `{user_id}` exactly once.
+pub(crate) fn check_scope_templates(templates: &[String]) -> Result<(), String> {
+    match templates
+        .iter()
+        .find(|template| template.matches(USER_ID_PLACEHOLDER).count() != 1)
+    {
+        Some(template) => Err(format!(
+            "scope template must contain {USER_ID_PLACEHOLDER} once: {template}"
+        )),
+        None => Ok(()),
+    }
+}
 
 /// Reads the stored credentials: `Ok(None)` = signed out, or stored but damaged beyond use;
 /// `Err` = present but unreadable right now (e.g. a locked file), which never counts as a sign-out.
@@ -65,6 +82,8 @@ pub struct EngineConfig {
     pub list_merge: ListMergeConfig,
     /// JSON Pointer to each document's title in its content; `None`: documents have no title.
     pub title_pointer: Option<String>,
+    /// Scopes subscribed after every join, each with `{user_id}` replaced by the joined user's id.
+    pub extra_scope_templates: Vec<String>,
     #[cfg(target_os = "wasi")]
     pub saved_store: Option<Vec<u8>>,
 }
@@ -190,6 +209,7 @@ struct Owner {
     store: Arc<Store>,
     /// The user this data dir belongs to; set again by every join's identity check.
     me: Uuid,
+    extra_scope_templates: Vec<String>,
     connection: Connection,
     timers: Timers,
     reader: ChangeLogReader,
@@ -225,6 +245,7 @@ impl Owner {
         events: mpsc::UnboundedSender<EngineEvent>,
     ) -> Result<(Owner, Controls), EngineError> {
         config.list_merge.validate().map_err(EngineError::Config)?;
+        check_scope_templates(&config.extra_scope_templates).map_err(EngineError::Config)?;
         socket_url(&config.server_url, Uuid::nil()).map_err(EngineError::Config)?;
         if let Some(pointer) = config.title_pointer.as_deref() {
             if !is_json_pointer(pointer) {
@@ -281,6 +302,7 @@ impl Owner {
             core,
             store: store.clone(),
             me,
+            extra_scope_templates: config.extra_scope_templates,
             connection,
             timers: Timers::default(),
             reader,
@@ -462,8 +484,25 @@ impl Owner {
             }
             self.me = user_id;
             self.rejected = None;
+            self.subscribe_extra_scopes().await;
         }
         Input::Reply { req, result }
+    }
+
+    /// Subscribes to each templated scope for the joined user, including any the server refused
+    /// on an earlier connection. Fed before the join reply, so its cursor load includes them.
+    async fn subscribe_extra_scopes(&mut self) {
+        let mut scopes = Vec::new();
+        for template in &self.extra_scope_templates {
+            let scope = template.replace(USER_ID_PLACEHOLDER, &self.me.to_string());
+            match self.store.subscribe(&scope).await {
+                Ok(()) => scopes.push(scope),
+                Err(error) => warn!(%error, %scope, "subscribing to a templated scope failed"),
+            }
+        }
+        if !scopes.is_empty() {
+            self.feed(Input::AddScopes(scopes)).await;
+        }
     }
 
     /// Reads the stored credentials: what is stored now signs the next join, and with nothing

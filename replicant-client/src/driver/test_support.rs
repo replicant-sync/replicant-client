@@ -110,6 +110,7 @@ pub(crate) fn config(server_url: &str, credentials: CredentialLoader) -> EngineC
         jitter_seed: 7,
         list_merge: ListMergeConfig::default(),
         title_pointer: Some("/title".into()),
+        extra_scope_templates: Vec::new(),
     }
 }
 

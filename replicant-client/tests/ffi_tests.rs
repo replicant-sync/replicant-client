@@ -131,6 +131,7 @@ fn create_with_config(
         title_pointer: strings[6].as_ptr(),
         saved_store: ptr::null(),
         saved_store_len: 0,
+        extra_scope_templates: ptr::null(),
     };
     change(&mut config);
     let mut handle = ptr::null_mut();
@@ -788,6 +789,35 @@ fn create_refuses_a_malformed_title_pointer_and_another_pointer_on_an_open_engin
 }
 
 #[test]
+fn create_refuses_a_scope_template_without_one_user_id_and_another_set_on_an_open_engine() {
+    let dir = tempfile::tempdir().unwrap();
+    for malformed in [
+        "collection:added",
+        "collection:{user_id}:{user_id}",
+        "collection:added:{user_id}\nown",
+    ] {
+        let templates = c(malformed);
+        let (result, handle) = create_with(dir.path(), |config| {
+            config.extra_scope_templates = templates.as_ptr()
+        });
+        assert_eq!(result, SyncResult::ErrorInvalidInput, "{malformed}");
+        assert!(handle.is_null());
+    }
+    let templates = c("collection:added:{user_id}\n\ncollection:liked:{user_id}\n");
+    let (result, handle) = create_with(dir.path(), |config| {
+        config.extra_scope_templates = templates.as_ptr()
+    });
+    assert_eq!(result, SyncResult::Success);
+    let other = c("collection:added:{user_id}");
+    let (result, second) = create_with(dir.path(), |config| {
+        config.extra_scope_templates = other.as_ptr()
+    });
+    assert_eq!(result, SyncResult::ErrorConfigMismatch);
+    assert!(second.is_null());
+    close(handle);
+}
+
+#[test]
 fn a_malformed_search_query_is_invalid_input() {
     let dir = tempfile::tempdir().unwrap();
     let handle = open(dir.path());
@@ -934,6 +964,7 @@ fn a_failed_create_leaves_the_out_handle_null() {
             title_pointer: ptr::null(),
             saved_store: ptr::null(),
             saved_store_len: 0,
+            extra_scope_templates: ptr::null(),
         };
         change(&mut config);
         let mut handle = stale;
