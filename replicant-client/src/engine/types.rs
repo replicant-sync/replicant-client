@@ -22,6 +22,7 @@ mod tests {
                 owner_id: Some(Uuid::from_u128(7)),
                 author_id: None,
                 read_only: false,
+                frozen: false,
                 source_doc_id: None,
                 derived_from: None,
                 title: Some("Just".into()),
@@ -58,6 +59,18 @@ mod tests {
         .unwrap();
         assert_eq!(envelope.content, json!({"n": 1200, "x": 1.5, "list": [2]}));
     }
+
+    #[test]
+    fn frozen_is_false_when_an_older_server_omits_it() {
+        let mut envelope = json!({"doc_id": "00000000-0000-0000-0000-000000000001",
+            "owner_id": null, "author_id": null, "read_only": true, "source_doc_id": null,
+            "derived_from": null, "title": null, "content": {}, "hash": "h", "seq": 1});
+        let older: DocEnvelope = serde_json::from_value(envelope.clone()).unwrap();
+        assert!(!older.frozen);
+        envelope["frozen"] = json!(true);
+        let frozen: DocEnvelope = serde_json::from_value(envelope).unwrap();
+        assert!(frozen.frozen);
+    }
 }
 
 pub type Seq = i64;
@@ -83,6 +96,9 @@ pub struct DocEnvelope {
     pub owner_id: Option<Uuid>,
     pub author_id: Option<Uuid>,
     pub read_only: bool,
+    /// A following publication the author stopped sharing: it no longer receives updates.
+    #[serde(default)]
+    pub frozen: bool,
     pub source_doc_id: Option<Uuid>,
     pub derived_from: Option<Uuid>,
     pub title: Option<String>,

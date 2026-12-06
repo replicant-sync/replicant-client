@@ -623,6 +623,7 @@ mod tests {
                 DocOp::SetMeta {
                     owner_id: Some(ME),
                     read_only: false,
+                    frozen: false,
                 },
                 DocOp::SetContent(json!({"n": 3})),
                 DocOp::InsertMarker(RowKind::Update),
@@ -647,6 +648,7 @@ mod tests {
                 DocOp::SetMeta {
                     owner_id: Some(ME),
                     read_only: false,
+                    frozen: false,
                 },
                 DocOp::SetContent(json!({"n": 3})),
                 DocOp::InsertMarker(RowKind::Update),

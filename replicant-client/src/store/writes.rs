@@ -398,6 +398,7 @@ mod tests {
             vec![DocOp::SetMeta {
                 owner_id: Some(ME),
                 read_only: true,
+                frozen: false,
             }]
         })
         .await;

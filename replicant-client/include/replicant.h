@@ -614,6 +614,7 @@ ReplicantSyncResult replicant_delete_document(struct Replicant *handle, const ch
  *   cut to 128 characters; null without a pointer or when that value is not a string.
  * - `content`: the host's own JSON value, as last written or synced.
  * - `read_only` (bool): the server marked it read-only (a publication); writes are refused.
+ * - `frozen` (bool): a following publication the author stopped sharing; it no longer updates.
  * - `visibility` (string): `public` (curated or read-only) or `private`.
  * - `source_doc_id`, `derived_from` (string or null): ids of the documents it came from.
  * - `created_at`, `updated_at` (string): RFC 3339 in UTC, e.g.

@@ -48,6 +48,7 @@ pub struct DocSnapshot {
     pub content: Value,
     pub owner_id: Option<Uuid>,
     pub read_only: bool,
+    pub frozen: bool,
     pub soft_deleted: bool,
     pub shadow: Option<Shadow>,
     /// Sorted by `mutation_id`.
@@ -95,6 +96,7 @@ pub enum DocOp {
     SetMeta {
         owner_id: Option<Uuid>,
         read_only: bool,
+        frozen: bool,
     },
     DeleteRows(Vec<Uuid>),
     DropAllRows,
@@ -147,9 +149,11 @@ impl DocSnapshot {
                 DocOp::SetMeta {
                     owner_id,
                     read_only,
+                    frozen,
                 } => {
                     s.owner_id = *owner_id;
                     s.read_only = *read_only;
+                    s.frozen = *frozen;
                 }
                 DocOp::DeleteRows(ids) => {
                     s.rows.retain(|r| !ids.contains(&r.mutation_id));
@@ -262,6 +266,7 @@ fn apply_upsert(
     let mut ops = vec![DocOp::SetMeta {
         owner_id: doc.owner_id,
         read_only: doc.read_only,
+        frozen: doc.frozen,
     }];
     let pending = snap.exists && !snap.rows.is_empty();
 
@@ -439,6 +444,7 @@ pub fn apply_change(
                 ops.push(DocOp::SetMeta {
                     owner_id: doc.owner_id,
                     read_only: doc.read_only,
+                    frozen: doc.frozen,
                 });
                 ops.push(DocOp::SetShadow(Shadow {
                     content: doc.content.clone(),
@@ -837,6 +843,7 @@ pub(crate) mod fixtures {
             content: content.clone(),
             owner_id: Some(ME),
             read_only: false,
+            frozen: false,
             soft_deleted: false,
             shadow: Some(shadow(content, seq)),
             rows: vec![],
@@ -987,6 +994,7 @@ pub(crate) mod change_fixtures {
             owner_id: Some(ME),
             author_id: None,
             read_only: false,
+            frozen: false,
             source_doc_id: None,
             derived_from: None,
             title: None,

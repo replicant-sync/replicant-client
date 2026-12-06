@@ -166,6 +166,7 @@ pub fn settle(
                 ops.push(DocOp::SetMeta {
                     owner_id: doc.owner_id,
                     read_only: doc.read_only,
+                    frozen: doc.frozen,
                 });
                 // The server's copy, never our prediction of it: if they differ, the settle
                 // invariant queues an upload of the difference.

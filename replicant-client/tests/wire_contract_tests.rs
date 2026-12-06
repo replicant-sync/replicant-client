@@ -249,6 +249,31 @@ fn document_shaped_replies_decode_into_doc_envelopes() {
     }
 }
 
+/// Every object in the fixture that carries `frozen` is a document envelope.
+fn frozen_envelopes(value: &Value, found: &mut Vec<Value>) {
+    match value {
+        Value::Object(map) => {
+            if map.contains_key("frozen") {
+                found.push(value.clone());
+            }
+            map.values().for_each(|v| frozen_envelopes(v, found));
+        }
+        Value::Array(items) => items.iter().for_each(|v| frozen_envelopes(v, found)),
+        _ => {}
+    }
+}
+
+#[test]
+fn every_recorded_envelope_decodes_its_frozen_flag() {
+    let mut found = Vec::new();
+    frozen_envelopes(&Value::Object(load_frames()), &mut found);
+    assert!(!found.is_empty(), "the fixture records frozen envelopes");
+    for raw in found {
+        let doc: DocEnvelope = serde_json::from_value(raw.clone()).unwrap();
+        assert_eq!(Some(doc.frozen), raw["frozen"].as_bool(), "{raw}");
+    }
+}
+
 #[test]
 fn error_replies_decode_into_server_errors() {
     let frames = load_frames();

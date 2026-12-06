@@ -333,6 +333,7 @@ fn documents_round_trip_through_writes_and_reads() {
             "content",
             "created_at",
             "derived_from",
+            "frozen",
             "id",
             "owner_id",
             "read_only",

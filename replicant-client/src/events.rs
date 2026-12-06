@@ -556,6 +556,7 @@ mod tests {
             title: Some("T".into()),
             content: json!({"title": "T"}),
             read_only: false,
+            frozen: false,
             visibility: "private",
             source_doc_id: None,
             derived_from: None,
