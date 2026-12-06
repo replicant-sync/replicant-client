@@ -9,6 +9,7 @@ pub mod ffi;
 pub mod host;
 #[cfg_attr(target_os = "wasi", path = "secret_store_web.rs")]
 pub mod secret_store;
+pub mod signed_request;
 #[cfg(target_os = "wasi")]
 mod sqlite_web;
 pub mod store;

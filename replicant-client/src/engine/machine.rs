@@ -227,6 +227,9 @@ pub enum Input {
     ServerCopyApplied {
         doc_id: Uuid,
     },
+    /// Scopes to subscribe to from the next cursor load on; the driver feeds them before the
+    /// join reply. Scopes already subscribed are ignored.
+    AddScopes(Vec<Scope>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -566,6 +569,13 @@ impl Core {
             Input::Reply { req, result } => self.on_reply(req, result, fx),
             Input::Timer(timer) => self.on_timer(timer, fx),
             Input::Cursors(list) => self.on_cursors(list, fx),
+            Input::AddScopes(scopes) => {
+                for scope in scopes {
+                    if !self.scope_names.contains(&scope) {
+                        self.scope_names.push(scope);
+                    }
+                }
+            }
             other => self.on_session_input(other, fx),
         }
     }
@@ -2523,6 +2533,7 @@ mod catch_up_tests {
                 owner_id: None,
                 author_id: None,
                 read_only: false,
+                frozen: false,
                 source_doc_id: None,
                 derived_from: None,
                 title: None,
@@ -3308,6 +3319,95 @@ mod catch_up_tests {
             .collect();
         assert_eq!(requested, vec!["own".to_string()]);
     }
+
+    fn requested_scopes(fx: &[Effect]) -> Vec<String> {
+        sends(fx)
+            .into_iter()
+            .filter_map(|(_, request)| match request {
+                Request::GetChangesSince { scope, .. } | Request::GetSnapshot { scope, .. } => {
+                    Some(scope)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Opens a socket, adds `added` while the join is outstanding, then answers the join.
+    fn join_adding(c: &mut Core, added: &[&str]) {
+        let (req, _) = sends(&c.step(opened(c))).pop().unwrap();
+        c.step(Input::AddScopes(
+            added.iter().map(|scope| scope.to_string()).collect(),
+        ));
+        c.step(Input::Reply {
+            req,
+            result: Ok(Response::Joined),
+        });
+    }
+
+    #[test]
+    fn added_scopes_catch_up_from_the_joins_cursor_load() {
+        let mut c = core();
+        c.step(Input::Start {
+            has_credentials: true,
+        });
+        join_adding(&mut c, &["collection:added:u1", "own"]);
+        let fx = c.step(Input::Cursors(vec![
+            ("own".into(), 5),
+            ("collection:curated".into(), 5),
+            ("collection:added:u1".into(), 7),
+        ]));
+        assert_eq!(
+            requested_scopes(&fx),
+            vec!["own", "collection:curated", "collection:added:u1"]
+        );
+        assert!(sends(&fx).iter().any(|(_, request)| *request
+            == Request::GetChangesSince {
+                scope: "collection:added:u1".into(),
+                cursor: 7,
+                limit: PAGE_LIMIT,
+            }));
+    }
+
+    #[test]
+    fn a_forbidden_added_scope_is_asked_for_once_per_join() {
+        let mut c = core();
+        c.step(Input::Start {
+            has_credentials: true,
+        });
+        join_adding(&mut c, &["collection:added:u1"]);
+        let fx = c.step(Input::Cursors(vec![
+            ("own".into(), 5),
+            ("collection:curated".into(), 5),
+        ]));
+        let (req, _) = sends(&fx)
+            .into_iter()
+            .find(|(_, request)| {
+                matches!(request, Request::GetSnapshot { scope, .. } if scope == "collection:added:u1")
+            })
+            .expect("a snapshot of the added scope");
+        let fx = c.step(Input::Reply {
+            req,
+            result: Err(ServerError::new("subscription_forbidden")),
+        });
+        assert!(fx.contains(&Effect::DropSubscription {
+            scope: "collection:added:u1".into(),
+        }));
+        let fx = c.step(Input::Push(change("collection:added:u1", 6, 0)));
+        assert!(requested_scopes(&fx).is_empty());
+
+        c.step(closed(&c));
+        c.step(Input::Timer(TimerId::Reconnect));
+        join_adding(&mut c, &["collection:added:u1"]);
+        let fx = c.step(Input::Cursors(vec![
+            ("own".into(), 5),
+            ("collection:curated".into(), 5),
+            ("collection:added:u1".into(), 0),
+        ]));
+        assert_eq!(
+            requested_scopes(&fx),
+            vec!["own", "collection:curated", "collection:added:u1"]
+        );
+    }
 }
 
 #[cfg(test)]
@@ -3377,6 +3477,7 @@ mod upload_orchestration_tests {
             owner_id: Some(ME),
             author_id: None,
             read_only: false,
+            frozen: false,
             source_doc_id: None,
             derived_from: None,
             title: None,
@@ -4324,6 +4425,7 @@ mod server_copy_tests {
             owner_id: Some(ME),
             author_id: None,
             read_only: false,
+            frozen: false,
             source_doc_id: None,
             derived_from: None,
             title: None,

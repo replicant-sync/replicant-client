@@ -51,3 +51,5 @@ exclude = [
 [fn]
 rename_args = "snake_case"
 
+[defines]
+"target_os = wasi" = "__wasi__"

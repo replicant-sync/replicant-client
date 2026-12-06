@@ -22,7 +22,9 @@ use crate::events::{
     ReplicantSyncEventCallback,
 };
 use crate::host::{self, Handle, HostConfig, OpenError};
+use crate::signed_request;
 use crate::store::StoreError;
+use crate::transport::wire::JoinAuth;
 
 /// Opaque handle. Every call except `replicant_process_events`, the
 /// `replicant_register_*_callback` calls and the destroy calls is thread-safe; the first two run
@@ -48,7 +50,7 @@ const PUMP_DESTROY_REQUESTED: u8 = 2;
 /// unknown `ReplicantHaltReason` is `Other`, an unknown error code is 0 (`Unknown`).
 pub const REPLICANT_ABI_VERSION_MAJOR: u32 = 1;
 /// See `REPLICANT_ABI_VERSION_MAJOR`.
-pub const REPLICANT_ABI_VERSION_MINOR: u32 = 1;
+pub const REPLICANT_ABI_VERSION_MINOR: u32 = 2;
 
 /// The library's ABI version, packed: `(major << 16) | minor`.
 #[no_mangle]
@@ -78,7 +80,8 @@ fn guard(body: impl FnOnce() -> SyncResult) -> SyncResult {
 pub enum SyncResult {
     Success = 0,
     ErrorInvalidInput = -1,
-    /// Enrollment only: the server could not be reached, or answered with an unexpected status.
+    /// Enrollment and `replicant_signed_request`: the server could not be reached or timed out.
+    /// Enrollment also returns it when the server answered with an unexpected status.
     ErrorConnection = -2,
     ErrorDatabase = -3,
     ErrorSerialization = -4,
@@ -114,6 +117,9 @@ pub enum SyncResult {
     ErrorBufferTooSmall = -15,
     /// The server refused the enrollment code (wrong or expired): ask for a new one.
     ErrorTokenRejected = -16,
+    /// ABI 1.2. No credentials are stored (or ones stored by 0.6 without an email, and no config
+    /// email): sign in first.
+    ErrorNotSignedIn = -17,
     ErrorUnknown = -99,
 }
 
@@ -159,6 +165,13 @@ pub struct ReplicantConfig {
     /// (`ErrorInvalidInput`).
     pub saved_store: *const u8,
     pub saved_store_len: usize,
+    /// ABI 1.2. May be null. Scopes to subscribe to besides `own` and `collection:curated`, one template
+    /// per line (empty lines are ignored), e.g. "collection:added:{user_id}". Each must contain
+    /// `{user_id}` exactly once, else `ErrorInvalidInput`; it is replaced by the user id of each
+    /// join, and the scopes are subscribed only after a join. A scope the server refuses
+    /// (`subscription_forbidden`) is dropped until the next join. Part of the shared-engine
+    /// check (`ErrorConfigMismatch`).
+    pub extra_scope_templates: *const c_char,
 }
 
 /// Merge policy for a list changed on both sides. `ReplicantListMerge_Full` is refused for now.
@@ -474,10 +487,11 @@ pub unsafe extern "C" fn replicant_create(
         else {
             return SyncResult::ErrorInvalidInput;
         };
-        let (Some(list_merge), Ok(fallback_email), Ok(title_pointer)) = (
+        let (Some(list_merge), Ok(fallback_email), Ok(title_pointer), Ok(extra_scope_templates)) = (
             list_merge_arg(config),
             nullable_str_arg(config.email),
             nullable_str_arg(config.title_pointer),
+            nullable_str_arg(config.extra_scope_templates),
         ) else {
             return SyncResult::ErrorInvalidInput;
         };
@@ -494,6 +508,12 @@ pub unsafe extern "C" fn replicant_create(
             title_pointer: title_pointer
                 .filter(|pointer| !pointer.is_empty())
                 .map(str::to_string),
+            extra_scope_templates: extra_scope_templates
+                .unwrap_or_default()
+                .lines()
+                .filter(|template| !template.is_empty())
+                .map(str::to_string)
+                .collect(),
             saved_store,
         };
         match host::attach(host_config) {
@@ -737,7 +757,10 @@ pub unsafe extern "C" fn replicant_delete_document(
 ///   cut to 128 characters; null without a pointer or when that value is not a string.
 /// - `content`: the host's own JSON value, as last written or synced.
 /// - `read_only` (bool): the server marked it read-only (a publication); writes are refused.
+/// - `frozen` (bool): a following publication the author stopped sharing; it no longer updates.
 /// - `visibility` (string): `public` (curated or read-only) or `private`.
+/// - `scopes` (array of strings): the sync scopes it is in, sorted, e.g. `["own"]`,
+///   `["collection:curated"]` or `["collection:added:<user id>"]`; empty when none is recorded.
 /// - `source_doc_id`, `derived_from` (string or null): ids of the documents it came from.
 /// - `created_at`, `updated_at` (string): RFC 3339 in UTC, e.g.
 ///   `2026-10-01T07:51:25.301096+00:00`. Times on this device: when the document was first
@@ -1559,7 +1582,8 @@ pub unsafe extern "C" fn replicant_enroll_claim(
                 .block_on(crate::enrollment::claim(&base_url, &request_email, &token))
                 .map_err(|error| match error {
                     crate::enrollment::EnrollError::InvalidToken => SyncResult::ErrorTokenRejected,
-                    crate::enrollment::EnrollError::InsecureUrl => SyncResult::ErrorInvalidInput,
+                    crate::enrollment::EnrollError::InsecureUrl
+                    | crate::enrollment::EnrollError::NotAnOrigin => SyncResult::ErrorInvalidInput,
                     crate::enrollment::EnrollError::InvalidResponse => {
                         SyncResult::ErrorSerialization
                     }
@@ -1655,6 +1679,168 @@ pub unsafe extern "C" fn replicant_clear_credentials(data_dir: *const c_char) ->
     })
 }
 
+// ===== Signed requests to the host's web API =====
+
+/// The handle's stored credential, as its engine joins with it.
+fn signing_credentials(replicant: &Replicant) -> Result<JoinAuth, SyncResult> {
+    match replicant.handle.credentials() {
+        Ok(Some(auth)) => Ok(auth),
+        Ok(None) => Err(SyncResult::ErrorNotSignedIn),
+        Err(_) => Err(SyncResult::ErrorDatabase),
+    }
+}
+
+/// The request line and body to sign; `None` for a missing or malformed argument. A null or
+/// empty body is a request without one.
+unsafe fn request_args<'a>(
+    method: *const c_char,
+    path_with_query: *const c_char,
+    body: *const c_char,
+) -> Option<(&'a str, &'a str, &'a str)> {
+    let (Some(method), Some(path_with_query), Ok(body)) = (
+        str_arg(method),
+        str_arg(path_with_query),
+        nullable_str_arg(body),
+    ) else {
+        return None;
+    };
+    signed_request::is_valid_request(method, path_with_query).then_some((
+        method,
+        path_with_query,
+        body.unwrap_or(""),
+    ))
+}
+
+/// ABI 1.2. Signs one request to the host's web API with the stored credential, for a host that sends it
+/// itself. Writes a JSON object of the four headers to send with it: `x-replicant-api-key`,
+/// `x-replicant-timestamp` (Unix seconds, now), `x-replicant-email` and `x-replicant-signature`.
+/// The api key and secret never leave the library. `method` is upper case, e.g. "POST";
+/// `path_with_query` starts with `/`, e.g. "/api/v1/added?page=2", and is sent exactly as given:
+/// already percent-encoded and normalized (no `{`, non-ASCII, `..` segments or `#`). `body` is
+/// the exact body sent, null or "" for none. Results:
+/// - `ErrorInvalidInput`: a null or non-UTF-8 argument, a method that is not upper case, or a
+///   path that does not start with `/` or that a URL parser would encode or normalize.
+/// - `ErrorNotSignedIn`: no credentials are stored.
+/// - `ErrorDatabase`: the stored credentials cannot be read right now.
+///
+/// # Safety
+/// Valid handle, C strings (`body` may be null) and out pointer; free the result with
+/// `replicant_string_free`.
+#[no_mangle]
+pub unsafe extern "C" fn replicant_sign_request(
+    handle: *mut Replicant,
+    method: *const c_char,
+    path_with_query: *const c_char,
+    body: *const c_char,
+    out_headers_json: *mut *mut c_char,
+) -> SyncResult {
+    guard(|| {
+        clear_out(out_headers_json);
+        if handle.is_null() || out_headers_json.is_null() {
+            return SyncResult::ErrorInvalidInput;
+        }
+        let Some((method, path_with_query, body)) = request_args(method, path_with_query, body)
+        else {
+            return SyncResult::ErrorInvalidInput;
+        };
+        let auth = match signing_credentials(&*handle) {
+            Ok(auth) => auth,
+            Err(result) => return result,
+        };
+        let headers = signed_request::headers(
+            &auth,
+            crate::store::now_unix(),
+            method,
+            path_with_query,
+            body,
+        );
+        write_json(out_headers_json, &headers)
+    })
+}
+
+/// ABI 1.2. Signs one request as `replicant_sign_request` does and sends it to `base_url` (an origin, e.g.
+/// "https://example.com") + `path_with_query`, with `content-type: application/json` when `body`
+/// is not empty. Writes the HTTP status and response body for every response, 4xx and 5xx
+/// included; free the body with `replicant_string_free`. Redirects are not followed. Not in a
+/// build without sockets (wasm).
+/// Results:
+/// - `Success`: the server answered; read `*out_status`.
+/// - `ErrorInvalidInput`: as for `replicant_sign_request`, or a `base_url` that is not https
+///   (`http://localhost` and `http://127.0.0.1` excepted) or has a path, query, fragment or user
+///   info. The server is not contacted.
+/// - `ErrorNotSignedIn`, `ErrorDatabase`: as for `replicant_sign_request`.
+/// - `ErrorConnection`: the server could not be reached or timed out.
+/// - `ErrorSerialization`: the response body holds a NUL.
+///
+/// Blocks the calling thread for the HTTP round trip (up to about 10 s to connect and 30 s for
+/// the request); never call it from an audio or UI thread.
+///
+/// # Safety
+/// Valid handle, C strings (`body` may be null) and out pointers.
+#[cfg(not(target_os = "wasi"))]
+#[no_mangle]
+pub unsafe extern "C" fn replicant_signed_request(
+    handle: *mut Replicant,
+    base_url: *const c_char,
+    method: *const c_char,
+    path_with_query: *const c_char,
+    body: *const c_char,
+    out_status: *mut i32,
+    out_body: *mut *mut c_char,
+) -> SyncResult {
+    guard(|| {
+        clear_out(out_body);
+        if handle.is_null() || out_status.is_null() || out_body.is_null() {
+            return SyncResult::ErrorInvalidInput;
+        }
+        *out_status = 0;
+        let (Some(base_url), Some((method, path_with_query, body))) = (
+            str_arg(base_url),
+            request_args(method, path_with_query, body),
+        ) else {
+            return SyncResult::ErrorInvalidInput;
+        };
+        let auth = match signing_credentials(&*handle) {
+            Ok(auth) => auth,
+            Err(result) => return result,
+        };
+        let (base_url, method, path_with_query, body) = (
+            base_url.to_string(),
+            method.to_string(),
+            path_with_query.to_string(),
+            body.to_string(),
+        );
+        let join_result = std::thread::spawn(move || {
+            let runtime = Runtime::new().map_err(|_| SyncResult::ErrorUnknown)?;
+            runtime
+                .block_on(signed_request::send(
+                    &base_url,
+                    &auth,
+                    &method,
+                    &path_with_query,
+                    &body,
+                ))
+                .map_err(|error| match error {
+                    crate::enrollment::EnrollError::InsecureUrl
+                    | crate::enrollment::EnrollError::NotAnOrigin => SyncResult::ErrorInvalidInput,
+                    _ => SyncResult::ErrorConnection,
+                })
+        })
+        .join();
+        let response = match join_result {
+            Ok(Ok(response)) => response,
+            Ok(Err(result)) => return result,
+            Err(_) => return SyncResult::ErrorUnknown,
+        };
+        let Ok(response_body) = CString::new(response.body) else {
+            return SyncResult::ErrorSerialization;
+        };
+        *out_status = i32::from(response.status);
+        *out_body = response_body.into_raw();
+        SyncResult::Success
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1733,7 +1919,7 @@ mod tests {
     }
 
     #[test]
-    fn this_version_s_structs_are_the_abi_1_1_sizes() {
+    fn this_version_s_structs_are_the_abi_1_2_sizes() {
         assert!(std::mem::size_of::<ReplicantConfig>() > CONFIG_SIZE_V1_0);
         assert_eq!(std::mem::size_of::<ReplicantState>(), STATE_SIZE_V1_0);
         #[cfg(target_pointer_width = "64")]
@@ -1743,7 +1929,7 @@ mod tests {
                 std::mem::size_of::<ReplicantConfig>(),
                 STATE_SIZE_V1_0
             ),
-            (80, 96, 16)
+            (80, 104, 16)
         );
     }
 
@@ -1766,18 +1952,14 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_restored_document_is_uploaded_without_another_write() {
+    /// A handle on `data_dir`, signed in as `ME`, syncing with `server_url`.
+    fn signed_in_handle(data_dir: &std::path::Path, server_url: &str) -> *mut Replicant {
         use crate::credentials::Credentials;
-        use crate::driver::test_server::ScriptedServer;
         use crate::secret_store;
-        use crate::store::test_support::{exec, ME};
+        use crate::store::test_support::ME;
 
-        let server_runtime = Runtime::new().unwrap();
-        let server = server_runtime.block_on(ScriptedServer::start(ME));
-        let dir = tempfile::tempdir().unwrap();
         secret_store::store(
-            dir.path(),
+            data_dir,
             &Credentials {
                 api_key: "k1".into(),
                 secret: "rps_test".into(),
@@ -1787,9 +1969,9 @@ mod tests {
         )
         .unwrap();
         let strings = [
-            dir.path().to_str().unwrap(),
+            data_dir.to_str().unwrap(),
             "replicant.sqlite3",
-            server.url.as_str(),
+            server_url,
             "a@b.c",
             "Test Host",
             "1.0",
@@ -1808,12 +1990,58 @@ mod tests {
             title_pointer: ptr::null(),
             saved_store: ptr::null(),
             saved_store_len: 0,
+            extra_scope_templates: ptr::null(),
         };
         let mut handle = ptr::null_mut();
         assert_eq!(
             unsafe { replicant_create(&config, &mut handle) },
             SyncResult::Success
         );
+        handle
+    }
+
+    #[test]
+    fn signed_request_ffi_is_callable_from_within_a_runtime() {
+        // The request runs on its own thread; the insecure and non-origin URLs fail before any
+        // network traffic.
+        let dir = tempfile::tempdir().unwrap();
+        let handle = signed_in_handle(dir.path(), "ws://127.0.0.1:9");
+        let (method, path) = (CString::new("GET").unwrap(), CString::new("/").unwrap());
+        let caller = Runtime::new().unwrap();
+        for base_url in ["http://example.com", "https://example.com/app"] {
+            let base_url = CString::new(base_url).unwrap();
+            let mut status = -1;
+            let mut body = ptr::null_mut();
+            let result = caller.block_on(async {
+                unsafe {
+                    replicant_signed_request(
+                        handle,
+                        base_url.as_ptr(),
+                        method.as_ptr(),
+                        path.as_ptr(),
+                        ptr::null(),
+                        &mut status,
+                        &mut body,
+                    )
+                }
+            });
+            assert_eq!(
+                (result, status, body),
+                (SyncResult::ErrorInvalidInput, 0, ptr::null_mut())
+            );
+        }
+        assert!(unsafe { replicant_destroy_and_wait(handle, 10_000) });
+    }
+
+    #[test]
+    fn a_restored_document_is_uploaded_without_another_write() {
+        use crate::driver::test_server::ScriptedServer;
+        use crate::store::test_support::{exec, ME};
+
+        let server_runtime = Runtime::new().unwrap();
+        let server = server_runtime.block_on(ScriptedServer::start(ME));
+        let dir = tempfile::tempdir().unwrap();
+        let handle = signed_in_handle(dir.path(), &server.url);
         let replicant = unsafe { &*handle };
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         while replicant.handle.state().sync != SyncView::Live {

@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.9.0 - 2026-12-06
+
+- C API 1.2:
+  - Each document's JSON has `frozen` (a following publication whose author stopped sharing it) and
+    `scopes` (the sync scopes it is in, sorted). Frozen needs replicant-server 0.6.0; older servers
+    work, with `frozen` always false.
+  - A document's scope-membership change now produces a `DocumentChanged` event.
+  - `ReplicantConfig.extra_scope_templates`: scopes to subscribe to besides `own` and
+    `collection:curated`, one template per line, with `{user_id}` replaced by the user id on each
+    join (e.g. `collection:added:{user_id}`).
+  - `replicant_sign_request` returns the four signed headers for a request the host sends itself.
+    The path must already be percent-encoded and normalized.
+  - `replicant_signed_request` signs and sends the request, and returns the status and body. Native
+    builds only (not wasm), and it blocks the calling thread for the round trip. `base_url` must be
+    an origin (https, or http for localhost and 127.0.0.1).
+  - New result `ErrorNotSignedIn = -17`: no credentials are stored.
+- The wire-contract fixture (`v2_frames.json`) is refreshed with the server's `frozen` field.
+
 ## 0.8.2 - 2026-12-04
 
 - Android: release assets `replicant-sdk-<version>-android-arm64.tar.gz` and `-android-x86_64.tar.gz`

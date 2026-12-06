@@ -164,6 +164,7 @@ fn open(dir: &Path, server_url: &str) -> *mut Replicant {
         title_pointer: ptr::null(),
         saved_store: ptr::null(),
         saved_store_len: 0,
+        extra_scope_templates: ptr::null(),
     };
     let mut handle = ptr::null_mut();
     assert_eq!(

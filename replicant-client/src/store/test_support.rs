@@ -118,6 +118,7 @@ pub(crate) async fn seed_synced(
             DocOp::SetMeta {
                 owner_id,
                 read_only: false,
+                frozen: false,
             },
             DocOp::SetShadow(Shadow {
                 hash: content_hash(&content),
@@ -141,6 +142,7 @@ pub(crate) fn envelope(
         owner_id,
         author_id: None,
         read_only: false,
+        frozen: false,
         source_doc_id: None,
         derived_from: None,
         title: None,

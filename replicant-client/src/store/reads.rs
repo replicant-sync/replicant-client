@@ -32,8 +32,12 @@ pub struct StoredDocument {
     pub title: Option<String>,
     pub content: Value,
     pub read_only: bool,
+    /// A following publication the author stopped sharing: it no longer receives updates.
+    pub frozen: bool,
     /// `public` for a curated or read-only document, `private` otherwise.
     pub visibility: &'static str,
+    /// The wire scopes it is a member of (`own`, `collection:curated`, …), sorted.
+    pub scopes: Vec<String>,
     pub source_doc_id: Option<Uuid>,
     pub derived_from: Option<Uuid>,
     pub created_at: String,
@@ -50,10 +54,12 @@ pub struct ParkedDocument {
 /// Visible documents (no pending delete), after `join`, narrowed by `filter` (`AND …`, may be empty).
 fn select_documents(join: &'static str, filter: &'static str) -> AssertSqlSafe<String> {
     AssertSqlSafe(format!(
-        "SELECT d.id, d.user_id, d.author_id, d.title, d.content, d.read_only, d.source_doc_id, \
-         d.derived_from, d.created_at, d.updated_at, (d.read_only = 1 OR EXISTS (SELECT 1 FROM \
-         doc_scopes s WHERE s.doc_id = d.id AND s.scope = '{SCOPE_CURATED}' AND s.member = 1)) \
-         AS public FROM documents d {join} WHERE d.deleted_at IS NULL {filter}"
+        "SELECT d.id, d.user_id, d.author_id, d.title, d.content, d.read_only, d.frozen, \
+         d.source_doc_id, d.derived_from, d.created_at, d.updated_at, (d.read_only = 1 OR EXISTS \
+         (SELECT 1 FROM doc_scopes s WHERE s.doc_id = d.id AND s.scope = '{SCOPE_CURATED}' \
+         AND s.member = 1)) AS public, (SELECT json_group_array(s.scope) FROM doc_scopes s \
+         WHERE s.doc_id = d.id AND s.member = 1) AS scopes \
+         FROM documents d {join} WHERE d.deleted_at IS NULL {filter}"
     ))
 }
 
@@ -71,10 +77,17 @@ fn parse_document(row: &SqliteRow) -> StoreResult<StoredDocument> {
         title: row.try_get("title")?,
         content: serde_json::from_str(&row.try_get::<String, _>("content")?)?,
         read_only: row.try_get::<i64, _>("read_only")? != 0,
+        frozen: row.try_get::<i64, _>("frozen")? != 0,
         visibility: if row.try_get::<i64, _>("public")? != 0 {
             "public"
         } else {
             "private"
+        },
+        scopes: {
+            let mut scopes: Vec<String> =
+                serde_json::from_str(&row.try_get::<String, _>("scopes")?)?;
+            scopes.sort_unstable();
+            scopes
         },
         source_doc_id: uuid("source_doc_id")?,
         derived_from: uuid("derived_from")?,
@@ -262,6 +275,52 @@ mod tests {
             let read = t.store.get_document(doc(n)).await.unwrap().unwrap();
             assert_eq!(read.visibility, expected, "doc {n}");
         }
+    }
+
+    #[tokio::test]
+    async fn frozen_is_read_and_serialised_in_the_document_json() {
+        let t = temp_store().await;
+        seed_synced(&t.store, doc(1), SCOPE_OWN, None, json!({"n": 1}), 3).await;
+        let read = t.store.get_document(doc(1)).await.unwrap().unwrap();
+        assert_eq!(serde_json::to_value(&read).unwrap()["frozen"], false);
+        exec(
+            &t.store,
+            &format!("UPDATE documents SET frozen = 1 WHERE id = '{}'", doc(1)),
+        )
+        .await;
+        let read = t.store.get_document(doc(1)).await.unwrap().unwrap();
+        assert!(read.frozen);
+        assert_eq!(serde_json::to_value(&read).unwrap()["frozen"], true);
+    }
+
+    #[tokio::test]
+    async fn scopes_list_the_scopes_a_document_is_a_member_of() {
+        let t = temp_store().await;
+        seed_synced(&t.store, doc(1), SCOPE_CURATED, None, json!({"n": 1}), 3).await;
+        exec(
+            &t.store,
+            &format!(
+                "INSERT INTO doc_scopes (doc_id, scope, member, seq) VALUES \
+                 ('{0}', 'collection:added:u1', 1, 4), ('{0}', 'collection:added:u2', 0, 5)",
+                doc(1)
+            ),
+        )
+        .await;
+        seed_synced(&t.store, doc(2), SCOPE_OWN, Some(ME), json!({"n": 2}), 6).await;
+        let curated = t.store.get_document(doc(1)).await.unwrap().unwrap();
+        assert_eq!(
+            serde_json::to_value(&curated).unwrap()["scopes"],
+            json!(["collection:added:u1", "collection:curated"])
+        );
+        let own = t.store.get_document(doc(2)).await.unwrap().unwrap();
+        assert_eq!(
+            serde_json::to_value(&own).unwrap()["scopes"],
+            json!(["own"])
+        );
+        assert_eq!(t.store.list_documents().await.unwrap(), vec![curated, own]);
+        exec(&t.store, "DELETE FROM doc_scopes").await;
+        let none = t.store.get_document(doc(2)).await.unwrap().unwrap();
+        assert!(none.scopes.is_empty());
     }
 
     #[tokio::test]

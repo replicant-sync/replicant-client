@@ -46,8 +46,8 @@ pub(crate) async fn load_snapshot(
         ..Default::default()
     };
     let row = sqlx::query(
-        "SELECT content, user_id, read_only, deleted_at, server_content, server_hash, server_seq \
-         FROM documents WHERE id = ?",
+        "SELECT content, user_id, read_only, frozen, deleted_at, server_content, server_hash, \
+         server_seq FROM documents WHERE id = ?",
     )
     .bind(&id)
     .fetch_optional(&mut *conn)
@@ -60,6 +60,7 @@ pub(crate) async fn load_snapshot(
             .map(|owner| Uuid::parse_str(&owner))
             .transpose()?;
         snap.read_only = row.try_get::<i64, _>("read_only")? != 0;
+        snap.frozen = row.try_get::<i64, _>("frozen")? != 0;
         snap.soft_deleted = row.try_get::<Option<String>, _>("deleted_at")?.is_some();
         if let Some(server_content) = row.try_get::<Option<String>, _>("server_content")? {
             let hash: String = row
@@ -264,18 +265,20 @@ async fn write_document(
     let row_changed = content_changed
         || before.owner_id != after.owner_id
         || before.read_only != after.read_only
+        || before.frozen != after.frozen
         || before.shadow != after.shadow;
     if row_changed {
         let now = now_rfc3339();
         let shadow = after.shadow.as_ref();
         sqlx::query(
             "INSERT INTO documents (id, user_id, content, hash, title, server_content, server_hash, \
-             server_seq, read_only, created_at, updated_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+             server_seq, read_only, frozen, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
              ON CONFLICT(id) DO UPDATE SET user_id = excluded.user_id, content = excluded.content, \
              hash = excluded.hash, title = excluded.title, \
              server_content = excluded.server_content, server_hash = excluded.server_hash, \
              server_seq = excluded.server_seq, read_only = excluded.read_only, \
+             frozen = excluded.frozen, \
              updated_at = CASE WHEN documents.content = excluded.content \
              THEN documents.updated_at ELSE excluded.updated_at END",
         )
@@ -288,6 +291,7 @@ async fn write_document(
         .bind(shadow.map(|s| s.hash.clone()))
         .bind(shadow.map(|s| s.seq))
         .bind(after.read_only as i64)
+        .bind(after.frozen as i64)
         .bind(&now)
         .bind(&now)
         .execute(&mut *conn)
@@ -327,7 +331,20 @@ fn visible_change(before: &DocSnapshot, after: &DocSnapshot) -> bool {
             && (before.content != after.content
                 || before.owner_id != after.owner_id
                 || before.read_only != after.read_only
-                || before.soft_deleted != after.soft_deleted))
+                || before.frozen != after.frozen
+                || before.soft_deleted != after.soft_deleted
+                || member_scopes(before) != member_scopes(after)))
+}
+
+fn member_scopes(snap: &DocSnapshot) -> Vec<&str> {
+    let mut scopes: Vec<&str> = snap
+        .memberships
+        .iter()
+        .filter(|m| m.member)
+        .map(|m| m.scope.as_str())
+        .collect();
+    scopes.sort_unstable();
+    scopes
 }
 
 pub(crate) async fn insert_marker(
@@ -452,8 +469,8 @@ mod tests {
     use super::*;
     use crate::engine::doc::change_fixtures::{env, upsert, with_upload};
     use crate::engine::doc::fixtures::{synced, APPEND, DOC};
-    use crate::engine::doc::{apply_change, DocEvent};
-    use crate::engine::types::{SCOPE_CURATED, SCOPE_OWN};
+    use crate::engine::doc::{apply_change, apply_snapshot_doc, DocEvent};
+    use crate::engine::types::{Change, ChangeKind, SCOPE_CURATED, SCOPE_OWN};
     use crate::store::test_support::*;
 
     #[tokio::test]
@@ -742,6 +759,132 @@ mod tests {
                 .map(|(k, o)| (k.to_string(), o.to_string()))
                 .collect::<Vec<_>>()
         );
+    }
+
+    #[tokio::test]
+    async fn a_same_hash_upsert_that_flips_frozen_is_written_and_logged_once() {
+        let t = temp_store().await;
+        let content = json!({"title": "Shared"});
+        seed_synced(&t.store, DOC, SCOPE_OWN, None, content.clone(), 3).await;
+        let log_size = || count(&t.store, "SELECT COUNT(*) FROM change_log");
+        let mut logged = log_size().await;
+        for (seq, frozen) in [(4, true), (5, false)] {
+            let before = snapshot(&t.store, DOC).await;
+            let mut doc = envelope(DOC, None, content.clone(), seq);
+            doc.frozen = frozen;
+            let change = upsert_change(SCOPE_OWN, doc.clone());
+            apply_with_envelope(&t.store, DOC, Some(&doc), |snap| {
+                apply_change(snap, &change, ME, &APPEND)
+            })
+            .await;
+
+            let after = snapshot(&t.store, DOC).await;
+            assert_eq!(after.shadow.as_ref().unwrap().hash, doc.hash, "same hash");
+            assert_eq!(after.shadow.as_ref().unwrap().seq, seq);
+            assert_eq!(after.frozen, frozen);
+            assert!(visible_change(&before, &after));
+            let read = t.store.get_document(DOC).await.unwrap().unwrap();
+            assert_eq!(read.frozen, frozen);
+            logged += 1;
+            assert_eq!(log_size().await, logged, "one entry for seq {seq}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_same_hash_upsert_that_changes_nothing_is_not_logged() {
+        let t = temp_store().await;
+        let content = json!({"title": "Shared"});
+        seed_synced(&t.store, DOC, SCOPE_OWN, None, content.clone(), 3).await;
+        let logged = count(&t.store, "SELECT COUNT(*) FROM change_log").await;
+        let doc = envelope(DOC, None, content, 4);
+        let change = upsert_change(SCOPE_OWN, doc.clone());
+        apply_with_envelope(&t.store, DOC, Some(&doc), |snap| {
+            apply_change(snap, &change, ME, &APPEND)
+        })
+        .await;
+        assert_eq!(snapshot(&t.store, DOC).await.shadow.unwrap().seq, 4);
+        assert_eq!(
+            count(&t.store, "SELECT COUNT(*) FROM change_log").await,
+            logged
+        );
+    }
+
+    const ADDED: &str = "collection:added:u1";
+
+    async fn scopes_of(store: &crate::store::Store) -> Vec<String> {
+        store.get_document(DOC).await.unwrap().unwrap().scopes
+    }
+
+    #[tokio::test]
+    async fn joining_a_scope_with_the_same_hash_is_logged_once() {
+        let t = temp_store().await;
+        let content = json!({"title": "Shared"});
+        seed_synced(&t.store, DOC, SCOPE_CURATED, None, content.clone(), 3).await;
+        let logged = count(&t.store, "SELECT COUNT(*) FROM change_log").await;
+        let doc = envelope(DOC, None, content, 3);
+        for _ in 0..2 {
+            apply_with_envelope(&t.store, DOC, Some(&doc), |snap| {
+                apply_snapshot_doc(snap, ADDED, &doc, ME, &APPEND)
+            })
+            .await;
+            assert_eq!(
+                count(&t.store, "SELECT COUNT(*) FROM change_log").await,
+                logged + 1,
+                "joining logs once; re-applying the membership logs nothing"
+            );
+        }
+        assert_eq!(scopes_of(&t.store).await, [ADDED, SCOPE_CURATED]);
+    }
+
+    #[tokio::test]
+    async fn joining_a_scope_with_new_content_is_logged_once() {
+        let t = temp_store().await;
+        seed_synced(&t.store, DOC, SCOPE_CURATED, None, json!({"title": "A"}), 3).await;
+        let logged = count(&t.store, "SELECT COUNT(*) FROM change_log").await;
+        let doc = envelope(DOC, None, json!({"title": "B"}), 4);
+        apply_with_envelope(&t.store, DOC, Some(&doc), |snap| {
+            apply_snapshot_doc(snap, ADDED, &doc, ME, &APPEND)
+        })
+        .await;
+        assert_eq!(
+            count(&t.store, "SELECT COUNT(*) FROM change_log").await,
+            logged + 1
+        );
+        assert_eq!(scopes_of(&t.store).await, [ADDED, SCOPE_CURATED]);
+    }
+
+    #[tokio::test]
+    async fn leaving_one_of_two_scopes_is_logged_once() {
+        let t = temp_store().await;
+        let content = json!({"title": "Shared"});
+        seed_synced(&t.store, DOC, SCOPE_CURATED, None, content.clone(), 3).await;
+        let doc = envelope(DOC, None, content, 3);
+        apply(&t.store, DOC, |snap| {
+            apply_snapshot_doc(snap, ADDED, &doc, ME, &APPEND)
+        })
+        .await;
+        let logged = count(&t.store, "SELECT COUNT(*) FROM change_log").await;
+        let leave = Change {
+            scope: ADDED.to_string(),
+            seq: 5,
+            prev_seq: 4,
+            doc_id: DOC,
+            kind: ChangeKind::Leave,
+            doc: None,
+            client_id: None,
+            upload_id: None,
+        };
+        for _ in 0..2 {
+            apply(&t.store, DOC, |snap| {
+                apply_change(snap, &leave, ME, &APPEND)
+            })
+            .await;
+            assert_eq!(
+                count(&t.store, "SELECT COUNT(*) FROM change_log").await,
+                logged + 1
+            );
+        }
+        assert_eq!(scopes_of(&t.store).await, [SCOPE_CURATED]);
     }
 
     #[tokio::test]

@@ -3,9 +3,11 @@
 #include "replicant.h"
 
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace replicant
 {
@@ -45,12 +47,20 @@ private:
             case ReplicantSyncResult_ErrorDocumentGone: return "The document was deleted";
             case ReplicantSyncResult_ErrorBufferTooSmall: return "A buffer is too small";
             case ReplicantSyncResult_ErrorTokenRejected: return "The enrollment code was refused";
+            case ReplicantSyncResult_ErrorNotSignedIn: return "Not signed in";
             case ReplicantSyncResult_ErrorUnknown: return "Unknown error";
             default: return "Unrecognized result";
         }
     }
 
     SyncResult m_result;
+};
+
+/** A web API response; every status, 4xx and 5xx included. */
+struct HttpResponse
+{
+    int status = 0;
+    std::string body;
 };
 
 /**
@@ -84,12 +94,15 @@ public:
         std::string title_pointer; ///< JSON Pointer to each document's title, e.g. "/title"; empty: no titles.
         std::string saved_store;   ///< From store_snapshot(), for a library built without file access (wasm);
                                    ///< empty: a new store. Elsewhere it must be empty (ErrorInvalidInput).
+        std::vector<std::string> extra_scope_templates; ///< e.g. "collection:added:{user_id}", subscribed after
+                                                        ///< each join with the user's id; each contains {user_id} once.
     };
 
     /** Opens the data dir (migrating it after an upgrade). Throws SyncException; its result()
         is ReplicantSyncResult_ErrorNewerSchema when a newer build migrated the database, and
         ReplicantSyncResult_ErrorInvalidInput for a list merge config the engine refuses
-        (ReplicantListMerge_Full, a malformed rule) or a title_pointer that is not a JSON Pointer. It is also ErrorInvalidInput when the
+        (ReplicantListMerge_Full, a malformed rule), a title_pointer that is not a JSON Pointer or an
+        extra scope template without exactly one {user_id}. It is also ErrorInvalidInput when the
         library's ABI major differs from this header's or its minor is older: the library and
         header were packaged from different versions. Call state() next. */
     explicit Client(const Config& config)
@@ -111,6 +124,10 @@ public:
         c_config.title_pointer = config.title_pointer.empty() ? nullptr : config.title_pointer.c_str();
         c_config.saved_store = config.saved_store.empty() ? nullptr : reinterpret_cast<const uint8_t*>(config.saved_store.data());
         c_config.saved_store_len = config.saved_store.size();
+        std::string extra_scope_templates;
+        for (const auto& scope_template : config.extra_scope_templates)
+            extra_scope_templates += scope_template + '\n';
+        c_config.extra_scope_templates = extra_scope_templates.empty() ? nullptr : extra_scope_templates.c_str();
         Replicant* raw_handle = nullptr;
         check(replicant_create(&c_config, &raw_handle));
         m_handle.reset(raw_handle);
@@ -294,6 +311,35 @@ public:
         return snapshot;
     }
 
+    /** The four x-replicant-* headers that sign one request to the host's web API with the
+        stored credential (see replicant_sign_request): an upper-case method, the path with its
+        query exactly as sent, already percent-encoded and normalized, and the exact body (empty
+        for none). Throws SyncException with ReplicantSyncResult_ErrorNotSignedIn when no one is
+        signed in, and ReplicantSyncResult_ErrorInvalidInput for a path a URL parser would change. */
+    std::map<std::string, std::string> sign_request(const std::string& method, const std::string& path,
+                                                    const std::string& body) const
+    {
+        char* json = nullptr;
+        check(replicant_sign_request(raw(), method.c_str(), path.c_str(), body.c_str(), &json));
+        return parse_headers(take_string(json));
+    }
+
+#if !defined(__wasi__)
+    /** Signs the request as sign_request does and sends it to base_url + path (see
+        replicant_signed_request). Blocks for the HTTP round trip: never call it from an audio or
+        UI thread. Throws SyncException; ReplicantSyncResult_ErrorConnection when the server
+        cannot be reached. */
+    HttpResponse signed_request(const std::string& base_url, const std::string& method, const std::string& path,
+                                const std::string& body) const
+    {
+        int32_t status = 0;
+        char* response_body = nullptr;
+        check(replicant_signed_request(raw(), base_url.c_str(), method.c_str(), path.c_str(), body.c_str(), &status,
+                                       &response_body));
+        return {status, take_string(response_body)};
+    }
+#endif
+
     static std::string get_version() { return replicant_get_version(); }
 
 private:
@@ -314,6 +360,43 @@ private:
         if (owned == nullptr)
             return {};
         return std::string(owned.get());
+    }
+
+    /** Reads one JSON string starting at or after `at` and leaves `at` past its closing quote. */
+    static std::string read_json_string(const std::string& json, size_t& at)
+    {
+        at = json.find('"', at);
+        if (at == std::string::npos)
+            throw SyncException(ReplicantSyncResult_ErrorSerialization);
+        std::string text;
+        for (++at; at < json.size() && json[at] != '"'; ++at)
+        {
+            if (json[at] == '\\')
+            {
+                ++at;
+                // Header values never need the other escapes.
+                if (at == json.size() || (json[at] != '"' && json[at] != '\\' && json[at] != '/'))
+                    throw SyncException(ReplicantSyncResult_ErrorSerialization);
+            }
+            text += json[at];
+        }
+        if (at == json.size())
+            throw SyncException(ReplicantSyncResult_ErrorSerialization);
+        ++at;
+        return text;
+    }
+
+    /** The flat JSON object of strings that replicant_sign_request writes. */
+    static std::map<std::string, std::string> parse_headers(const std::string& json)
+    {
+        std::map<std::string, std::string> headers;
+        size_t at = 0;
+        while (json.find('"', at) != std::string::npos)
+        {
+            const std::string name = read_json_string(json, at);
+            headers[name] = read_json_string(json, at);
+        }
+        return headers;
     }
 
     Replicant* raw() const { return m_handle.get(); }

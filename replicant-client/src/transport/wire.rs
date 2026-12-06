@@ -30,17 +30,23 @@ pub struct JoinPayload {
 }
 
 impl JoinAuth {
-    /// Hex HMAC-SHA256 over `"{timestamp}.{email}.{api_key}."` (the body is empty for a join).
+    /// Signs a join, whose body is empty.
     pub fn sign(&self, timestamp: i64) -> JoinPayload {
-        let mut mac = Hmac::<Sha256>::new_from_slice(self.api_secret.as_bytes())
-            .expect("HMAC accepts any key size");
-        mac.update(format!("{timestamp}.{}.{}.", self.email, self.api_key).as_bytes());
         JoinPayload {
             email: self.email.clone(),
             api_key: self.api_key.clone(),
-            signature: hex::encode(mac.finalize().into_bytes()),
+            signature: self.signature(timestamp, ""),
             timestamp,
         }
+    }
+
+    /// Hex HMAC-SHA256 over `"{timestamp}.{email}.{api_key}.{body}"`, as the server's
+    /// `ReplicantServer.Auth.create_signature/5` computes it.
+    pub fn signature(&self, timestamp: i64, body: &str) -> String {
+        let mut mac = Hmac::<Sha256>::new_from_slice(self.api_secret.as_bytes())
+            .expect("HMAC accepts any key size");
+        mac.update(format!("{timestamp}.{}.{}.{body}", self.email, self.api_key).as_bytes());
+        hex::encode(mac.finalize().into_bytes())
     }
 }
 
