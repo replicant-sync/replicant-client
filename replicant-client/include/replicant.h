@@ -31,7 +31,7 @@ namespace replicant {
 /**
  * See `REPLICANT_ABI_VERSION_MAJOR`.
  */
-#define REPLICANT_ABI_VERSION_MINOR 1
+#define REPLICANT_ABI_VERSION_MINOR 2
 
 /**
  * Longest email, in bytes.
@@ -337,8 +337,8 @@ enum ReplicantSyncResult
    */
   ReplicantSyncResult_ErrorTokenRejected = -16,
   /**
-   * No credentials are stored (or ones stored by 0.6 without an email, and no config email):
-   * sign in first.
+   * ABI 1.2. No credentials are stored (or ones stored by 0.6 without an email, and no config
+   * email): sign in first.
    */
   ReplicantSyncResult_ErrorNotSignedIn = -17,
   ReplicantSyncResult_ErrorUnknown = -99,
@@ -418,7 +418,7 @@ typedef struct ReplicantConfig {
   const uint8_t *saved_store;
   size_t saved_store_len;
   /**
-   * May be null. Scopes to subscribe to besides `own` and `collection:curated`, one template
+   * ABI 1.2. May be null. Scopes to subscribe to besides `own` and `collection:curated`, one template
    * per line (empty lines are ignored), e.g. "collection:added:{user_id}". Each must contain
    * `{user_id}` exactly once, else `ErrorInvalidInput`; it is replaced by the user id of each
    * join, and the scopes are subscribed only after a join. A scope the server refuses
@@ -994,7 +994,7 @@ ReplicantSyncResult replicant_set_credentials(const char *data_dir,
 ReplicantSyncResult replicant_clear_credentials(const char *data_dir);
 
 /**
- * Signs one request to the host's web API with the stored credential, for a host that sends it
+ * ABI 1.2. Signs one request to the host's web API with the stored credential, for a host that sends it
  * itself. Writes a JSON object of the four headers to send with it: `x-replicant-api-key`,
  * `x-replicant-timestamp` (Unix seconds, now), `x-replicant-email` and `x-replicant-signature`.
  * The api key and secret never leave the library. `method` is upper case, e.g. "POST";
@@ -1018,7 +1018,7 @@ ReplicantSyncResult replicant_sign_request(struct Replicant *handle,
 
 #if !defined(__wasi__)
 /**
- * Signs one request as `replicant_sign_request` does and sends it to `base_url` (an origin, e.g.
+ * ABI 1.2. Signs one request as `replicant_sign_request` does and sends it to `base_url` (an origin, e.g.
  * "https://example.com") + `path_with_query`, with `content-type: application/json` when `body`
  * is not empty. Writes the HTTP status and response body for every response, 4xx and 5xx
  * included; free the body with `replicant_string_free`. Redirects are not followed. Not in a
