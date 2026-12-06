@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::json;
 use tokio::runtime::Runtime;
+use uuid::Uuid;
 
 use super::fanout::FanOut;
 use super::{
@@ -14,9 +15,12 @@ use super::{
 use crate::driver::test_server::ScriptedServer;
 use crate::engine::list_merge::{ListMergeConfig, ListMergePolicy};
 use crate::engine::machine::{ConnectionView, HaltReason, SyncView};
+use crate::engine::types::{SCOPE_CURATED, SCOPE_OWN};
 use crate::secret_store::{self, Credentials};
-use crate::store::test_support::{count, exec, v012_db, v1_doc, v1_user, ME};
-use crate::store::Store;
+use crate::store::test_support::{
+    count, envelope, exec, upsert_change, v012_db, v1_doc, v1_user, ME,
+};
+use crate::store::{Store, StoredDocument};
 
 /// Nothing listens here, so an engine with credentials keeps failing to connect.
 const OFFLINE: &str = "ws://127.0.0.1:9";
@@ -225,6 +229,74 @@ fn a_write_reaches_every_handle_once_as_local() {
     }
     assert!(writer.close().wait(WAIT));
     assert!(reader.close().wait(WAIT));
+}
+
+fn document_changed_where(
+    handle: &Handle,
+    what: &str,
+    matches: impl Fn(&StoredDocument) -> bool,
+) -> StoredDocument {
+    let found = |event: &HostEvent| match event {
+        HostEvent::DocumentChanged { document, .. } if matches(document) => Some(document.clone()),
+        _ => None,
+    };
+    let seen = events_until(handle, what, |events| {
+        events.iter().any(|e| found(e).is_some())
+    });
+    seen.iter().find_map(found).unwrap()
+}
+
+#[test]
+fn a_frozen_only_flip_reaches_the_host_as_a_document_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let handle = attach(config(dir.path(), OFFLINE)).unwrap();
+    let doc_id = Uuid::from_u128(0xF0);
+    let content = json!({"title": "Shared"});
+    let first = upsert_change(SCOPE_OWN, envelope(doc_id, None, content.clone(), 3));
+    let mut frozen = envelope(doc_id, None, content, 4);
+    frozen.frozen = true;
+    let flip = upsert_change(SCOPE_OWN, frozen);
+    handle
+        .block_on(handle.store().apply_changes(ME, SCOPE_OWN, &[first], 3))
+        .unwrap();
+    document_changed_where(&handle, "the document", |d| d.id == doc_id && !d.frozen);
+    handle
+        .block_on(handle.store().apply_changes(ME, SCOPE_OWN, &[flip], 4))
+        .unwrap();
+    let document =
+        document_changed_where(&handle, "the frozen flip", |d| d.id == doc_id && d.frozen);
+    assert_eq!(serde_json::to_value(&document).unwrap()["frozen"], true);
+    assert!(handle.close().wait(WAIT));
+}
+
+#[test]
+fn joining_a_scope_reaches_the_host_as_a_document_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let handle = attach(config(dir.path(), OFFLINE)).unwrap();
+    let doc_id = Uuid::from_u128(0xF1);
+    let added = format!("collection:added:{ME}");
+    let doc = envelope(doc_id, None, json!({"title": "Shared"}), 3);
+    handle
+        .block_on(
+            handle
+                .store()
+                .apply_snapshot_page(ME, SCOPE_CURATED, std::slice::from_ref(&doc)),
+        )
+        .unwrap();
+    document_changed_where(&handle, "the curated document", |d| {
+        d.id == doc_id && d.scopes == [SCOPE_CURATED]
+    });
+    handle
+        .block_on(handle.store().apply_snapshot_page(ME, &added, &[doc]))
+        .unwrap();
+    let document = document_changed_where(&handle, "the added scope", |d| {
+        d.id == doc_id && d.scopes.contains(&added)
+    });
+    assert_eq!(
+        serde_json::to_value(&document).unwrap()["scopes"],
+        json!([added, SCOPE_CURATED])
+    );
+    assert!(handle.close().wait(WAIT));
 }
 
 #[test]

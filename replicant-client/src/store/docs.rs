@@ -332,7 +332,19 @@ fn visible_change(before: &DocSnapshot, after: &DocSnapshot) -> bool {
                 || before.owner_id != after.owner_id
                 || before.read_only != after.read_only
                 || before.frozen != after.frozen
-                || before.soft_deleted != after.soft_deleted))
+                || before.soft_deleted != after.soft_deleted
+                || member_scopes(before) != member_scopes(after)))
+}
+
+fn member_scopes(snap: &DocSnapshot) -> Vec<&str> {
+    let mut scopes: Vec<&str> = snap
+        .memberships
+        .iter()
+        .filter(|m| m.member)
+        .map(|m| m.scope.as_str())
+        .collect();
+    scopes.sort_unstable();
+    scopes
 }
 
 pub(crate) async fn insert_marker(
@@ -457,8 +469,8 @@ mod tests {
     use super::*;
     use crate::engine::doc::change_fixtures::{env, upsert, with_upload};
     use crate::engine::doc::fixtures::{synced, APPEND, DOC};
-    use crate::engine::doc::{apply_change, DocEvent};
-    use crate::engine::types::{SCOPE_CURATED, SCOPE_OWN};
+    use crate::engine::doc::{apply_change, apply_snapshot_doc, DocEvent};
+    use crate::engine::types::{Change, ChangeKind, SCOPE_CURATED, SCOPE_OWN};
     use crate::store::test_support::*;
 
     #[tokio::test]
@@ -795,6 +807,84 @@ mod tests {
             count(&t.store, "SELECT COUNT(*) FROM change_log").await,
             logged
         );
+    }
+
+    const ADDED: &str = "collection:added:u1";
+
+    async fn scopes_of(store: &crate::store::Store) -> Vec<String> {
+        store.get_document(DOC).await.unwrap().unwrap().scopes
+    }
+
+    #[tokio::test]
+    async fn joining_a_scope_with_the_same_hash_is_logged_once() {
+        let t = temp_store().await;
+        let content = json!({"title": "Shared"});
+        seed_synced(&t.store, DOC, SCOPE_CURATED, None, content.clone(), 3).await;
+        let logged = count(&t.store, "SELECT COUNT(*) FROM change_log").await;
+        let doc = envelope(DOC, None, content, 3);
+        for _ in 0..2 {
+            apply_with_envelope(&t.store, DOC, Some(&doc), |snap| {
+                apply_snapshot_doc(snap, ADDED, &doc, ME, &APPEND)
+            })
+            .await;
+            assert_eq!(
+                count(&t.store, "SELECT COUNT(*) FROM change_log").await,
+                logged + 1,
+                "joining logs once; re-applying the membership logs nothing"
+            );
+        }
+        assert_eq!(scopes_of(&t.store).await, [ADDED, SCOPE_CURATED]);
+    }
+
+    #[tokio::test]
+    async fn joining_a_scope_with_new_content_is_logged_once() {
+        let t = temp_store().await;
+        seed_synced(&t.store, DOC, SCOPE_CURATED, None, json!({"title": "A"}), 3).await;
+        let logged = count(&t.store, "SELECT COUNT(*) FROM change_log").await;
+        let doc = envelope(DOC, None, json!({"title": "B"}), 4);
+        apply_with_envelope(&t.store, DOC, Some(&doc), |snap| {
+            apply_snapshot_doc(snap, ADDED, &doc, ME, &APPEND)
+        })
+        .await;
+        assert_eq!(
+            count(&t.store, "SELECT COUNT(*) FROM change_log").await,
+            logged + 1
+        );
+        assert_eq!(scopes_of(&t.store).await, [ADDED, SCOPE_CURATED]);
+    }
+
+    #[tokio::test]
+    async fn leaving_one_of_two_scopes_is_logged_once() {
+        let t = temp_store().await;
+        let content = json!({"title": "Shared"});
+        seed_synced(&t.store, DOC, SCOPE_CURATED, None, content.clone(), 3).await;
+        let doc = envelope(DOC, None, content, 3);
+        apply(&t.store, DOC, |snap| {
+            apply_snapshot_doc(snap, ADDED, &doc, ME, &APPEND)
+        })
+        .await;
+        let logged = count(&t.store, "SELECT COUNT(*) FROM change_log").await;
+        let leave = Change {
+            scope: ADDED.to_string(),
+            seq: 5,
+            prev_seq: 4,
+            doc_id: DOC,
+            kind: ChangeKind::Leave,
+            doc: None,
+            client_id: None,
+            upload_id: None,
+        };
+        for _ in 0..2 {
+            apply(&t.store, DOC, |snap| {
+                apply_change(snap, &leave, ME, &APPEND)
+            })
+            .await;
+            assert_eq!(
+                count(&t.store, "SELECT COUNT(*) FROM change_log").await,
+                logged + 1
+            );
+        }
+        assert_eq!(scopes_of(&t.store).await, [SCOPE_CURATED]);
     }
 
     #[tokio::test]
